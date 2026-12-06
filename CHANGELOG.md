@@ -1,5 +1,15 @@
 # Changelog
 
+## [v2.6.0] - 2026-12-06
+
+### WebUI redesign: Material 3 Expressive (HMA-OSS / LSPosed style)
+- Rebuilt the KernelSU/APatch/MMRL WebUI theme after the Material 3 Expressive (Android 16) language used by HMA-OSS and LSPosed: tonal surfaces, vibrant accents, larger expressive shapes (30dp cards, 28dp dialogs, pill controls), shape-morph on press, springy motion, emphasized typography. All controls, JS hooks and content are unchanged.
+- Full light + dark schemes now follow the system (`prefers-color-scheme`, Material You style) instead of forcing dark; `data-theme` still allows manual override. Safe-area insets, reduced-motion and high-contrast support retained.
+- No module behaviour changes; kernel logic untouched. Pure presentation-layer restyle of `webroot/`.
+
+### Notes
+- Update in place or flash over 2.5.2, then reboot once.
+
 ## [v2.5.2] - 2026-11-22
 
 ### Conflict handling
