@@ -229,8 +229,18 @@ guard_triggered() {
   [ "$(config_get triggered "$THERMALCORE_GUARD_STATE" 2>/dev/null)" = "1" ]
 }
 
+battery_dir() {
+  for _bd in battery bms battery0 mtk-battery qcom-battery main-battery BATTERY; do
+    if [ -d "$THERMALCORE_SYSROOT/sys/class/power_supply/$_bd" ]; then
+      print -nr -- "$_bd"; return 0
+    fi
+  done
+  print -nr -- battery
+}
+
 battery_temp_c() {
-  read_val /sys/class/power_supply/battery/temp; _raw="$_RV"
+  _bdir="$(battery_dir)"
+  read_val "/sys/class/power_supply/$_bdir/temp"; _raw="$_RV"
   if [ -n "$_raw" ] && is_int "$_raw"; then
     normalize_temp "$_raw"; return 0
   fi
@@ -477,21 +487,26 @@ status_json() {
   is_uint "$_mem_total" || _mem_total=0
   is_uint "$_mem_avail" || _mem_avail=0
   _btemp="$(battery_temp_c)"
-  read_val /sys/class/power_supply/battery/status; _bstatus="$_RV"
-  read_val /sys/class/power_supply/battery/capacity; _bcap="$_RV"; is_uint "$_bcap" || _bcap=0
-  read_val /sys/class/power_supply/battery/current_now; _bcur="$_RV"; is_int "$_bcur" || _bcur=0
-  read_val /sys/class/power_supply/battery/voltage_now; _bvolt="$_RV"; is_int "$_bvolt" || _bvolt=0
-  read_val /sys/class/power_supply/battery/health; _bhealth="$_RV"
+  _bdir="$(battery_dir)"
+  read_val "/sys/class/power_supply/$_bdir/status"; _bstatus="$_RV"
+  read_val "/sys/class/power_supply/$_bdir/capacity"; _bcap="$_RV"; is_uint "$_bcap" || _bcap=0
+  read_val "/sys/class/power_supply/$_bdir/current_now"; _bcur="$_RV"; is_int "$_bcur" || _bcur=0
+  read_val "/sys/class/power_supply/$_bdir/voltage_now"; _bvolt="$_RV"; is_int "$_bvolt" || _bvolt=0
+  read_val "/sys/class/power_supply/$_bdir/health"; _bhealth="$_RV"
   _cpu_usage="$(cpu_usage_pct)"
 
   [ -f "$THERMALCORE_DETECT_CACHE" ] || detect_refresh >/dev/null 2>&1
   _chipset="unknown"; _platform="unknown"; _device="unknown"; _model="unknown"
   _android="unknown"; _kernel="unknown"; _rootmgr="Unknown"; _sdk=0
+  _socv="unknown"; _romn="unknown"; _romv="unknown"
   if [ -f "$THERMALCORE_DETECT_CACHE" ]; then
     while IFS='=' read -r _dk _dv; do
       case "$_dk" in
         chipset) _chipset="$_dv" ;;
         platform) _platform="$_dv" ;;
+        soc_vendor) _socv="$_dv" ;;
+        rom_name) _romn="$_dv" ;;
+        rom_version) _romv="$_dv" ;;
         device) _device="$_dv" ;;
         product_model) _model="$_dv" ;;
         android_release) _android="$_dv" ;;
@@ -515,7 +530,7 @@ status_json() {
   _nl_bool="$(config_get NIGHT_LEAN)";        [ "${_nl_bool:-1}" = "0" ] && _nl_bool=false || _nl_bool=true
   status_conflicts
 
-  json_escape_val "${_modver:-2.6.0}"; _jv_modver="$_JE"
+  json_escape_val "${_modver:-2.7.0}"; _jv_modver="$_JE"
   json_escape_val "$_learning"; _jv_learning="$_JE"
   json_escape_val "$_debug"; _jv_debug="$_JE"
   json_escape_val "${_last_backup:-none}"; _jv_backup="$_JE"
@@ -523,6 +538,9 @@ status_json() {
   json_escape_val "${_device:-unknown}"; _jv_device="$_JE"
   json_escape_val "${_chipset:-unknown}"; _jv_chipset="$_JE"
   json_escape_val "${_platform:-unknown}"; _jv_platform="$_JE"
+  json_escape_val "${_socv:-unknown}"; _jv_socv="$_JE"
+  json_escape_val "${_romn:-unknown}"; _jv_romn="$_JE"
+  json_escape_val "${_romv:-unknown}"; _jv_romv="$_JE"
   json_escape_val "${_android:-unknown}"; _jv_android="$_JE"
   json_escape_val "${_kernel:-unknown}"; _jv_kernel="$_JE"
   json_escape_val "${_rootmgr:-Unknown}"; _jv_rootmgr="$_JE"
@@ -550,6 +568,8 @@ status_json() {
     "model": "${_jv_model}",
     "device": "${_jv_device}",
     "chipset": "${_jv_chipset}",
+    "soc_vendor": "${_jv_socv}",
+    "rom": "${_jv_romn} ${_jv_romv}",
     "platform": "${_jv_platform}",
     "android": "${_jv_android}",
     "sdk": ${_sdk:-0},

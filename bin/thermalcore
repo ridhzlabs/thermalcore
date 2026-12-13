@@ -87,7 +87,7 @@ cmd_status() {
   cat <<EOF
 ThermalCore $(grep -m1 '^version=' "$THERMALCORE_MODDIR/module.prop" | cut -d= -f2)
   profile      : $(current_profile)
-  battery      : ${_btemp:-?}C  ($(read_file /sys/class/power_supply/battery/status), $(read_file /sys/class/power_supply/battery/capacity)%)
+  battery      : ${_btemp:-?}C  ($(read_file "/sys/class/power_supply/$(battery_dir)/status"), $(read_file "/sys/class/power_supply/$(battery_dir)/capacity")%)
   thermal max  : ${_tmax:-?}C
   daemon       : $(pidof thermal-cored 2>/dev/null | awk '{print "pid "$1}' || echo stopped)
   learning     : $(prop_get persist.sys.rianixia.learning_enabled unknown)
@@ -112,7 +112,7 @@ cmd_detect() {
       return 0 ;;
     ""|summary)
       detect_refresh >/dev/null
-      detect_cache | grep -E '^(chipset|platform|hardware|device|product_model|android_release|kernel|root_manager|mem_total_kb|cpu_cluster_count|gpu_kind|gpu_name|gpu_governor|thermal_zone_count|storage_devs)=' \
+      detect_cache | grep -E '^(chipset|soc_vendor|rom_name|rom_version|platform|hardware|device|product_model|android_release|kernel|root_manager|mem_total_kb|cpu_cluster_count|gpu_kind|gpu_name|gpu_governor|thermal_zone_count|storage_devs)=' \
         | while IFS='=' read -r k v; do printf '  %-24s %s\n' "$k" "$v"; done
       return 0 ;;
     *) echo "usage: thermalcore detect [--json|--refresh]" >&2; return 2 ;;

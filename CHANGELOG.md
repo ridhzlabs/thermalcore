@@ -1,5 +1,16 @@
 # Changelog
 
+## [v2.7.0] - 2026-12-06
+
+### Broader device & ROM support
+- SoC vendor detection (Qualcomm/Snapdragon, MediaTek, Samsung Exynos, Google Tensor, Unisoc, HiSilicon Kirin) shown in the WebUI device card and status JSON, with platform/hardware heuristics as fallback.
+- ROM detection and display: HyperOS/MIUI, ColorOS/realme UI/OxygenOS, OriginOS/FuntouchOS, One UI, MagicOS, HiOS, XOS, EMUI and Flyme.
+- Battery supply node is probed (`battery`, `bms`, `battery0`, `mtk-battery`, `qcom-battery`, …) instead of assuming `battery`.
+- GPU devfreq detection also recognises `bifrost`/`valhall` Mali nodes; README compatibility section updated.
+
+### Notes
+- Detection only: ThermalCore still writes exclusively to standard sysfs nodes that exist on the device. Update in place or flash over 2.6.0, then reboot once.
+
 ## [v2.6.0] - 2026-12-06
 
 ### WebUI redesign: Material 3 Expressive (HMA-OSS / LSPosed style)

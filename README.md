@@ -48,8 +48,11 @@
 
 - **Android:** 10+ (tested on Android 16), arm64.
 - **Root managers:** KernelSU, APatch and MMRL for the full WebUI experience. Magisk can run the CLI/service side; its manager has no native webroot, so the WebUI is not available there.
-- **Chipsets:** runtime sysfs detection. Validated on MT6878; generic fallbacks cover Qualcomm KGSL/devfreq, Exynos/Tensor devfreq and legacy Mali nodes.
+- **SoCs:** runtime sysfs detection. Validated on MT6878 (MediaTek); generic fallbacks cover Qualcomm/Snapdragon (KGSL + devfreq), MediaTek Dimensity/Helio, Samsung Exynos, Google Tensor, Unisoc (Mali devfreq) and HiSilicon Kirin, plus legacy Mali/Xclipse nodes. The detected SoC vendor is shown in the WebUI.
+- **ROMs:** the WebUI detects and displays HyperOS/MIUI, ColorOS/realme UI/OxygenOS, OriginOS/FuntouchOS, One UI, MagicOS, HiOS, XOS, EMUI and Flyme, and falls back to generic sysfs on AOSP-based ROMs. Battery nodes (`battery`, `bms`, `mtk-battery`, …) are probed instead of assumed.
 - **Updates:** managers that read `updateJson` (KernelSU, APatch, MMRL) can update in place from the module page.
+
+> Detection is best-effort: ThermalCore only writes to standard Linux sysfs nodes that exist on the device, and skips what the kernel does not expose. If your device behaves oddly, open an issue with the output of `thermalcore detect` and `thermalcore status --json`.
 
 ## Install
 
@@ -117,7 +120,7 @@ Root cause: this ROM's `/system/bin/sh` has no `printf` builtin, so every `print
 Requirements: Python 3 (stdlib only), Git.
 
 ```sh
-python3 scripts/build_zip.py --out dist/ThermalCore-2.6.0.zip
+python3 scripts/build_zip.py --out dist/ThermalCore-2.7.0.zip
 ```
 
 The script packages exactly the module payload, sets executable modes, embeds the installer checksums and optionally overrides version metadata:

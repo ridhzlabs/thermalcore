@@ -85,7 +85,7 @@ gpu_max_node=max_gpuclk"
     esac
     case "$_name $_realname" in
       *dvfsrc*|*memory*|*bandwidth*|*bw*|*bus*|*cache*|*cci*) continue ;;
-      *mali*|*kgsl*|*gpu*|*g3d*|*adreno*|*xclipse*|*tensor*|*exynos*|*3d*)
+      *mali*|*kgsl*|*gpu*|*g3d*|*adreno*|*xclipse*|*tensor*|*exynos*|*3d*|*bifrost*|*valhall*)
         read_val "/sys/class/devfreq/$_name/governor"; _gov="$_RV"
         read_val "/sys/class/devfreq/$_name/available_governors"; _avail="$_RV"
         read_val "/sys/class/devfreq/$_name/min_freq"; _min="$_RV"
@@ -214,6 +214,10 @@ detect_refresh() {
     _pp="$THERMALCORE_DATA/.props.$$"
     _p_soc=""; _p_platform=""; _p_hw=""; _p_dev=""; _p_model=""
     _p_rel=""; _p_sdk=""; _p_fp=""; _p_abi=""
+    _p_socm=""; _p_manu=""
+    _p_hyper=""; _p_hyperi=""; _p_miui=""; _p_oplus=""; _p_realme=""
+    _p_vivon=""; _p_vivov=""; _p_oneui=""; _p_magic=""; _p_magic2=""
+    _p_emui=""; _p_flyme=""; _p_hios=""; _p_xos=""
     ( getprop ) > "$_pp" 2>/dev/null
     if [ -s "$_pp" ]; then
       while IFS= read -r _pl; do
@@ -221,14 +225,30 @@ detect_refresh() {
         _pv="${_pl#*]: [}"; _pv="${_pv%]}"
         case "$_pk" in
           ro.soc.model)             _p_soc="$_pv" ;;
+          ro.soc.manufacturer)      _p_socm="$_pv" ;;
           ro.board.platform)        _p_platform="$_pv" ;;
           ro.hardware)              _p_hw="$_pv" ;;
           ro.product.device)        _p_dev="$_pv" ;;
           ro.product.model)         _p_model="$_pv" ;;
+          ro.product.manufacturer)  _p_manu="$_pv" ;;
           ro.build.version.release) _p_rel="$_pv" ;;
           ro.build.version.sdk)     _p_sdk="$_pv" ;;
           ro.build.fingerprint)     _p_fp="$_pv" ;;
           ro.product.cpu.abi)       _p_abi="$_pv" ;;
+          ro.mi.os.version.name)    _p_hyper="$_pv" ;;
+          ro.mi.os.version.incremental) _p_hyperi="$_pv" ;;
+          ro.miui.ui.version.name)  _p_miui="$_pv" ;;
+          ro.build.version.oplusrom) _p_oplus="$_pv" ;;
+          ro.build.version.realmeui) _p_realme="$_pv" ;;
+          ro.vivo.os.name)          _p_vivon="$_pv" ;;
+          ro.vivo.os.version)       _p_vivov="$_pv" ;;
+          ro.build.version.oneui)   _p_oneui="$_pv" ;;
+          ro.magic.version.magic)   _p_magic="$_pv" ;;
+          ro.build.version.magic)   _p_magic2="$_pv" ;;
+          ro.build.version.emui)    _p_emui="$_pv" ;;
+          ro.flyme.version)         _p_flyme="$_pv" ;;
+          ro.build.version.hios)    _p_hios="$_pv" ;;
+          ro.build.version.xos)     _p_xos="$_pv" ;;
         esac
       done < "$_pp"
     fi
@@ -242,11 +262,78 @@ detect_refresh() {
     [ -n "$_p_sdk" ] || _p_sdk=0
     [ -n "$_p_fp" ] || _p_fp="unknown"
     [ -n "$_p_abi" ] || _p_abi="arm64-v8a"
+
+    _socv=""
+    case "$(print -nr -- "$_p_socm" | tr 'A-Z' 'a-z')" in
+      *qualcomm*) _socv=qualcomm ;;
+      *mediatek*) _socv=mediatek ;;
+      *samsung*)  _socv=exynos ;;
+      *google*)   _socv=google ;;
+      *unisoc*|*spreadtrum*) _socv=unisoc ;;
+      *hisilicon*|*huawei*)  _socv=hisilicon ;;
+    esac
+    if [ -z "$_socv" ]; then
+      _p_all="$(print -nr -- "$_p_platform $_p_hw" | tr 'A-Z' 'a-z')"
+      case "$_p_all" in
+        *qcom*|*msm*|*sm[0-9]*|*kalama*|*taro*|*lahaina*|*pineapple*|*crow*|*sun*) _socv=qualcomm ;;
+        *mt[0-9]*|*mtk*)       _socv=mediatek ;;
+        *exynos*|*s5e*|*universal*) _socv=exynos ;;
+        *gs[0-9]*|*tensor*|*zuma*) _socv=google ;;
+        *ums*|*sprd*)          _socv=unisoc ;;
+        *kirin*|*hi[0-9]*)     _socv=hisilicon ;;
+      esac
+    fi
+    [ -n "$_socv" ] || _socv=unknown
+
+    _romn=""; _romv=""
+    if [ -n "$_p_hyper$_p_hyperi" ]; then
+      _romn=HyperOS; _romv="${_p_hyper:-$_p_hyperi}"
+    elif [ -n "$_p_miui" ]; then
+      _romn=MIUI; _romv="$_p_miui"
+    elif [ -n "$_p_oplus" ]; then
+      _romn="${_p_oplus%% *}"; _romv="${_p_oplus#* }"
+      [ "$_romv" = "$_romn" ] && _romv=""
+    elif [ -n "$_p_realme" ]; then
+      _romn="realme UI"; _romv="$_p_realme"
+    elif [ -n "$_p_vivon" ]; then
+      _romn="$_p_vivon"; _romv="$_p_vivov"
+    elif [ -n "$_p_oneui" ]; then
+      _romn="One UI"; _romv="$_p_oneui"
+    elif [ -n "$_p_magic$_p_magic2" ]; then
+      _romn=MagicOS; _romv="$_p_magic$_p_magic2"
+    elif [ -n "$_p_emui" ]; then
+      _romn=EMUI; _romv="$_p_emui"
+    elif [ -n "$_p_flyme" ]; then
+      _romn=Flyme; _romv="$_p_flyme"
+    elif [ -n "$_p_hios" ]; then
+      _romn=HiOS; _romv="$_p_hios"
+    elif [ -n "$_p_xos" ]; then
+      _romn=XOS; _romv="$_p_xos"
+    else
+      case "$_p_manu" in
+        TECNO|Tecno)       _romn=HiOS ;;
+        INFINIX|Infinix)   _romn=XOS ;;
+        itel|Itel)         _romn=itelOS ;;
+        Xiaomi|Redmi|POCO) _romn=MIUI ;;
+        realme)            _romn="realme UI" ;;
+        OPPO|OnePlus)      _romn=ColorOS ;;
+        vivo|iQOO)         _romn=FuntouchOS ;;
+        HONOR)             _romn=MagicOS ;;
+        HUAWEI)            _romn=EMUI ;;
+        Samsung)           _romn="One UI" ;;
+      esac
+    fi
+    [ -n "$_romn" ] || _romn=unknown
+    [ -n "$_romv" ] || _romv=unknown
+
     print -r -- "chipset=$_p_soc"
     print -r -- "platform=$_p_platform"
+    print -r -- "soc_vendor=$_socv"
     print -r -- "hardware=$_p_hw"
     print -r -- "device=$_p_dev"
     print -r -- "product_model=$_p_model"
+    print -r -- "rom_name=$_romn"
+    print -r -- "rom_version=$_romv"
     print -r -- "android_release=$_p_rel"
     print -r -- "sdk_int=$_p_sdk"
     print -r -- "build_fingerprint=$_p_fp"

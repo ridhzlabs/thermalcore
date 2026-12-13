@@ -71,7 +71,7 @@
 
   var DEMO_STATUS = {
     module: {
-      id: 'thermal-core', version: '2.6.0', profile: 'balanced', uptime_s: 90210,
+      id: 'thermal-core', version: '2.7.0', profile: 'balanced', uptime_s: 90210,
       daemon: { pid: 4094, alive: true, learning: 'true', debug: 'false' },
       guard: { enabled: true, triggered: false, battery_max_c: 45, interval_s: 30, last_check: 0 },
       toggles: { cpu: true, gpu: true, io: true, vm: true },
@@ -79,7 +79,7 @@
       latest_backup: 'install-initial'
     },
     device: {
-      model: 'Demo Device', device: 'demo', chipset: 'MT6878', platform: 'mt6878',
+      model: 'Demo Device', device: 'demo', chipset: 'MT6878', soc_vendor: 'MediaTek', rom: 'HyperOS 2.0', platform: 'mt6878',
       android: '16', sdk: 36, kernel: '5.15.0-demo', root_manager: 'KernelSU',
       mem_total_mb: 7594, mem_avail_mb: 2660
     },
@@ -357,9 +357,9 @@
     var gpu = s.gpu || {};
     var cpu = s.cpu || {};
 
-    setText('versionChip', 'v' + (mod.version || '2.6.0'));
-    el('versionChip').textContent = 'v' + (mod.version || '2.6.0');
-    setText('aboutVersion', mod.version || '2.6.0');
+    setText('versionChip', 'v' + (mod.version || '2.7.0'));
+    el('versionChip').textContent = 'v' + (mod.version || '2.7.0');
+    setText('aboutVersion', mod.version || '2.7.0');
     setText('footerUpdate', state.demo ? 'preview' : ('updated ' + new Date().toLocaleTimeString()));
 
     var profile = mod.profile || 'balanced';
@@ -446,6 +446,8 @@
       ['Model', dev.model],
       ['Device', dev.device],
       ['Chipset', dev.chipset],
+      ['SoC vendor', dev.soc_vendor],
+      ['ROM', dev.rom],
       ['Platform', dev.platform],
       ['Android', (dev.android || '—') + (dev.sdk ? ' (API ' + dev.sdk + ')' : '')],
       ['Kernel', dev.kernel],
