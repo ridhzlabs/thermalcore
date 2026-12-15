@@ -25,11 +25,13 @@
 | Auto-detection | CPU clusters, governors, available freqs, GPU node, thermal zones, storage, RAM, SoC and root manager |
 | Profiles | `battery_saver`, `smartherm`, `balanced`, `performance`, `gaming`, plus a fully editable `custom` profile |
 | Custom tuning | CPU/GPU frequency caps, governors, I/O scheduler and read-ahead, VM tunables, sugov rate limits |
-| Thermal guard | Watches battery temperature and caps CPU/GPU when the threshold is crossed, then restores the profile on cooldown |
+| Thermal guard | Watches battery, skin and SoC sensors with hysteresis and a shared rate limit, caps CPU/GPU when a threshold is crossed, then restores the profile on cooldown |
+| Audio safety | `gaming` protects FastMixer: ramped CPU caps, governor untouched, no compaction boost, one-shot underrun/overrun snapshot |
+| Diagnostics | Read-only `modem` (network type/RAT/RSRP only, no operator/cell/IMEI) and `trace` (1–5 min CSV with audio footer) |
 | Adaptive relief | Multitasking-safe memory relief under pressure plus a night lean mode — reversible kernel-cache trims only, never kills apps or drops the page cache |
 | AI engine | Bundled `thermal-cored` daemon adapts to vendor thermal zones and learning props |
 | WebUI | Live dashboard, one-tap profiles, guard controls, custom editor, backup/restore, log export |
-| Conflict awareness | Passively reports other tuning/battery modules, including ones that lock cpufreq nodes (never writes to them), so you can avoid fighting over the same sysfs knobs |
+| Conflict awareness | Passively reports other tuning/battery modules, including ones that lock cpufreq nodes. When a Frosty-style VM/IO tuner is active, ThermalCore skips those shared knobs (or forces them with `OVERRIDE_CONFLICTS=1`) |
 | Safety net | Auto snapshot before apply, rollback on failure, factory restore on uninstall, managed-path-only writes |
 | Updates | `updateJson` enabled, so the KernelSU/APatch manager can check and install new releases directly |
 
@@ -41,7 +43,7 @@
 | `smartherm` | smart governor, cool 88% sustained cap | smart, 80% cap | lean read-ahead | zram-friendly swap, longer-lived caches, light compaction | cool + efficient daily driver, apps stay warm |
 | `balanced` | smart governor, gentle 95% cap | smart, 90% cap | lean read-ahead | lean writeback, no watermark boost | daily driver |
 | `performance` | full clocks, boost churn trimmed | performance governor | low latency | latency-friendly | heavy apps |
-| `gaming` | sustained high caps, boost churn trimmed | high caps + floor | low latency | responsiveness | long gaming sessions |
+| `gaming` | sustained high caps, boost churn trimmed, audio-safe ramps | high caps + floor | low latency | responsiveness | long gaming sessions (MLBB) |
 | `custom` | your values | your values | your values | your values | full control |
 
 ## Compatibility
@@ -71,10 +73,13 @@ thermalcore status --json          # machine-readable snapshot
 thermalcore detect --refresh      # re-scan hardware
 thermalcore profiles              # list profiles and mark the active one
 thermalcore apply balanced        # snapshot + apply
+thermalcore apply gaming --dry-run # print planned writes only
 thermalcore custom set GPU_MAX_FREQ_PCT 70
 thermalcore custom setmany CPU_GOVERNOR=schedutil VM_SWAPPINESS=60
 thermalcore guard start|status|stop
 thermalcore relief start|status|stop   # adaptive RAM relief + night lean watcher
+thermalcore modem                 # read-only radio diagnostics (privacy-filtered)
+thermalcore trace --minutes 1     # lightweight CSV + audio snapshot footer
 thermalcore log export             # copy the log to /sdcard/Download/
 thermalcore backup [name]         # manual snapshot
 thermalcore backups               # list snapshots
@@ -95,6 +100,14 @@ A lightweight watcher (one tick every 30 s, single backlight + meminfo read) tha
 
 Config keys: `ENABLE_RAM_RELIEF`, `NIGHT_LEAN`, `RAM_RELIEF_LOW_PCT` (5–50, default 15), `RAM_RELIEF_INTERVAL` (15–300 s, default 30), `NIGHT_START_HOUR` / `NIGHT_END_HOUR` (default 1 / 6).
 
+## Guard, audio safety & coexistence
+
+- **Thresholds:** `THERMAL_GUARD_SKIN_MAX_C` / `_RECOVER_C` (default 43/41), `THERMAL_GUARD_SOC_MAX_C` / `_RECOVER_C` (80/75), `THERMAL_GUARD_BATTERY_MAX_C` / `THERMAL_GUARD_RECOVER_C` (45/42), `THERMAL_GUARD_RATE_LIMIT_S` (60). The JSON status exposes the live values and a `reason`.
+- **Ownership:** `THERMAL_OWNERSHIP=cooperative` (default) never raises a cap a vendor daemon lowered; `aggressive` forces the profile cap. Vendor trips are never written either way.
+- **Audio safety:** `PROTECT_AUDIO=1` (default in `gaming`) ramps CPU max caps, leaves the governor alone, skips compaction boosts and records a one-shot FastMixer snapshot. Override per session with `THERMALCORE_PROTECT_AUDIO=1`.
+- **Coexistence:** when a Frosty-style module owns VM/IO tuning, ThermalCore skips swappiness, scheduler and read-ahead writes with a note. `OVERRIDE_CONFLICTS=1` forces them; prefer disabling the duplicate module.
+- **Diagnostics:** `thermalcore modem` is read-only and privacy-filtered; `thermalcore trace --minutes N` samples every 30 s with the screen off and 5 s with it on (override with `THERMALCORE_TRACE_IDLE_INTERVAL` / `THERMALCORE_TRACE_ACTIVE_INTERVAL`), then appends the audio snapshot.
+
 ## Performance
 
 Measured on the test device (56 thermal zones, 2 CPU policies) before and after the 2.1.0 hot-path rewrite:
@@ -114,13 +127,14 @@ Root cause: this ROM's `/system/bin/sh` has no `printf` builtin, so every `print
 - A snapshot is taken before each apply; rollback triggers automatically on critical failure.
 - Uninstall restores `install-initial` values and removes runtime data.
 - The thermal guard caps frequencies and restores the previous profile after cooldown.
+- Cooperative mode never raises a cap a vendor thermal daemon lowered; shared VM/IO knobs are skipped when a conflicting module is active. Radio diagnostics and tracing are read-only, and dbus/telephony data is filtered to network/RAT/signal fields only.
 
 ## Build
 
 Requirements: Python 3 (stdlib only), Git.
 
 ```sh
-python3 scripts/build_zip.py --out dist/ThermalCore-2.7.0.zip
+python3 scripts/build_zip.py --out dist/ThermalCore-2.8.0.zip
 ```
 
 The script packages exactly the module payload, sets executable modes, embeds the installer checksums and optionally overrides version metadata:
@@ -137,7 +151,7 @@ The offline mock suite builds a fake sysfs tree and exercises detection, profile
 su -c 'sh tests/mock_test.sh'
 ```
 
-Expected: `70 passed, 0 failed`.
+Expected: `228 passed, 0 failed`.
 
 ## CI/CD
 

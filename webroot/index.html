@@ -28,7 +28,7 @@
     </div>
   </div>
   <div class="header-meta">
-    <span class="chip" id="versionChip">v2.7.0</span>
+    <span class="chip" id="versionChip">v2.8.0</span>
     <span class="pill pill-warn" id="bridgePill">checking…</span>
   </div>
 </header>
@@ -141,6 +141,19 @@
         <div class="inline-actions">
           <button class="btn btn-ghost btn-sm" type="button" id="quickRestartDaemon">Restart AI daemon</button>
         </div>
+      </article>
+    </div>
+
+    <div class="grid two">
+      <article class="card">
+        <div class="card-head"><h2>Guard sensors</h2><span class="hint" id="guardOwnership">—</span></div>
+        <div class="device-grid" id="guardGrid"></div>
+        <div class="stat-foot muted" id="guardReason">—</div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Audio safety</h2><span class="hint" id="audioState">—</span></div>
+        <div class="device-grid" id="audioGrid"></div>
+        <p class="hint">One-shot FastMixer snapshot at profile apply or trace end — never polled.</p>
       </article>
     </div>
 
@@ -269,10 +282,17 @@
       </details>
 
       <details class="card acc">
-        <summary><span>Expert</span><small>schedutil rate limits (µs)</small></summary>
+        <summary><span>Expert</span><small>schedutil rate limits &amp; audio safety</small></summary>
         <div class="acc-body">
           <label class="field"><span>up_rate_limit_us</span><input type="number" id="c_sugov_up" min="-1" max="10000" inputmode="numeric"></label>
           <label class="field"><span>down_rate_limit_us</span><input type="number" id="c_sugov_down" min="-1" max="10000" inputmode="numeric"></label>
+          <label class="field">
+            <span>Audio protection</span>
+            <select id="c_protect_audio">
+              <option value="0">off</option>
+              <option value="1">on (keep vendor CPU governor, ramp max_freq, no compaction boost)</option>
+            </select>
+          </label>
           <p class="hint">Only applied on kernels exposing a schedutil/sugov_ext tunable directory.</p>
         </div>
       </details>
@@ -328,6 +348,14 @@
         <input type="range" id="s_guard_max" min="35" max="60" step="1" value="45">
       </label>
       <label class="field">
+        <span>Skin threshold <b id="s_guard_skin_val">43°C</b></span>
+        <input type="range" id="s_guard_skin" min="38" max="50" step="1" value="43">
+      </label>
+      <label class="field">
+        <span>SoC threshold <b id="s_guard_soc_val">80°C</b></span>
+        <input type="range" id="s_guard_soc" min="60" max="100" step="1" value="80">
+      </label>
+      <label class="field">
         <span>Check interval</span>
         <select id="s_guard_interval">
           <option value="10">10 s</option>
@@ -337,8 +365,26 @@
           <option value="300">5 min</option>
         </select>
       </label>
-      <p class="hint">Recovery hysteresis is automatic (threshold − 3 °C): the previous profile is
-        re-applied once the battery cools down.</p>
+      <label class="field">
+        <span>Action rate limit</span>
+        <select id="s_guard_rate">
+          <option value="10">10 s</option>
+          <option value="30">30 s</option>
+          <option value="60">60 s</option>
+          <option value="120">2 min</option>
+          <option value="300">5 min</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Vendor thermal ownership</span>
+        <select id="s_ownership">
+          <option value="cooperative">Cooperative — respect vendor caps</option>
+          <option value="aggressive">Aggressive — force profile caps</option>
+        </select>
+      </label>
+      <p class="hint">Skin/SoC recover automatically with hysteresis (skin − 2 °C, SoC − 5 °C, battery − 3 °C).
+        Cooperative mode never raises a cap that a vendor thermal daemon lowered; it also skips VM/IO knobs
+        shared with a detected module such as Frosty.</p>
     </div>
 
     <div class="section-head sm"><h2>Adaptive relief</h2></div>
@@ -398,6 +444,18 @@
       </div>
       <p class="hint">A snapshot of the original kernel values is captured at install time and on
          every profile apply. Restoring rewrites only the managed sysfs nodes.</p>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Diagnostics</h2><span class="hint">read-only</span></div>
+      <div class="inline-actions">
+        <button class="btn btn-ghost btn-sm" type="button" id="modemRun">Radio diagnostics</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="traceRun">Sample 1 min</button>
+      </div>
+      <p class="hint">Radio diagnostics prints only network type, registration, RAT and RSRP/RSRQ — never operator,
+        cell ID, IMEI or phone number, and never changes network mode. Sampling writes a lightweight CSV to
+        <code>/data/adb/thermal-core/logs</code> with a one-shot audio snapshot at the end.</p>
+      <pre class="log-view hidden" id="diagView"></pre>
     </div>
 
     <div class="card">

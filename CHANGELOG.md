@@ -1,5 +1,19 @@
 # Changelog
 
+## [v2.8.0] - 2026-12-16
+
+### Multi-sensor guard, audio safety, coexistence & diagnostics
+- Thermal guard now watches three sensors — battery (45 °C), skin/`ap_ntc` (43 °C) and SoC (80 °C) — with per-sensor hysteresis (skin −2 °C, SoC −5 °C, battery −3 °C), a shared action rate limit (60 s) and a reason string in `guard.state`/`status --json`. `THERMAL_OWNERSHIP=cooperative` (default) respects vendor thermal caps and never raises a cap a vendor daemon lowered; `aggressive` forces profile caps.
+- Audio safety for long MLBB sessions: `gaming` ships `PROTECT_AUDIO=1`. While enabled, CPU caps are ramped in steps, the governor is left untouched, compaction boosts are skipped, and a one-shot FastMixer snapshot (`underruns`/`overruns`/jitter) is recorded at apply/trace end. No polling daemon.
+- Module coexistence: conflict detection now maps each detected module to thermal/CPU/VM/IO domains. Frosty-style VM/IO tuners make ThermalCore skip swappiness, scheduler and read-ahead writes with an explicit note; set `OVERRIDE_CONFLICTS=1` to force them.
+- Diagnostics: `thermalcore modem` prints only network type, data state, RAT, NR state and RSRP/RSRQ (operator, cell ID, IMEI and phone number are filtered out) and is read-only. `thermalcore trace --minutes 1..5` writes a lightweight CSV with adaptive 5 s/30 s on/off-screen sampling and an audio-snapshot footer.
+- `thermalcore apply <profile> --dry-run` and a WebUI **Dry run** button print planned writes without touching anything.
+- WebUI: Guard sensors and Audio safety cards, skin/SoC sliders, rate-limit and ownership selects, custom `PROTECT_AUDIO`, and read-only radio/trace diagnostic buttons.
+- Tests: mock suite extended to 228 checks (conflict skips/override, audio snapshot, audio-safe apply, modem privacy, trace, status JSON fields, dry-run).
+
+### Notes
+- Update in place or flash over 2.7.0, then reboot once. Defaults are conservative; validate MLBB 30 min from cool and idle drain after updating. Uninstall still restores install-initial values.
+
 ## [v2.7.0] - 2026-12-06
 
 ### Broader device & ROM support

@@ -37,10 +37,14 @@ Status & info
   detect --refresh       re-scan hardware now
   profiles               list profiles, mark active
   doctor                 self-test: root, detection, writables, backup
+  modem                  read-only filtered radio diagnostics (no operator/cell id)
+  trace [--minutes N] [--out FILE]
+                         sample temps/clocks to CSV (1-5 min, default 3)
   version                print version
 
 Profiles
-  apply <name>           apply battery_saver|smartherm|balanced|performance|gaming|custom
+  apply <name> [--dry-run] apply battery_saver|smartherm|balanced|performance|gaming|custom
+                         (--dry-run prints planned writes, changes nothing)
   custom get [all|KEY]   read custom profile (default: all)
   custom set KEY VALUE   set one custom key (validated)
   custom setmany K=V...  set several custom keys atomically (validated)
@@ -150,8 +154,29 @@ cpu_freq_nodes_writable() {
 
 cmd_apply() {
   need_root
-  _name="$1"
-  [ -z "$_name" ] && { echo "usage: thermalcore apply <battery_saver|smartherm|balanced|performance|gaming|custom>" >&2; return 2; }
+  _name=""; _dry=0
+  for _arg in "$@"; do
+    case "$_arg" in
+      --dry-run) _dry=1 ;;
+      -*) echo "usage: thermalcore apply <name> [--dry-run]" >&2; return 2 ;;
+      *)
+        if [ -z "$_name" ]; then _name="$_arg"; else
+          echo "usage: thermalcore apply <name> [--dry-run]" >&2; return 2
+        fi ;;
+    esac
+  done
+  [ -z "$_name" ] && { echo "usage: thermalcore apply <battery_saver|smartherm|balanced|performance|gaming|custom> [--dry-run]" >&2; return 2; }
+  if [ "$_dry" = "1" ]; then
+    THERMALCORE_DRYRUN=1; export THERMALCORE_DRYRUN
+    case "$_name" in custom) init_default_config ;; esac
+    APPLY_FAIL=0; APPLY_WARN=0; APPLY_NOTE=""
+    echo "dry-run: $_name (no changes written)"
+    apply_profile "$_name" "--no-backup"
+    _rc=$?
+    printf '%s' "$APPLY_NOTE"
+    echo "dry-run: $_name complete (rc=$_rc)"
+    return "$_rc"
+  fi
   if ! cpu_freq_nodes_writable; then
     echo "apply aborted: CPU frequency nodes are read-only or locked (chmod 444)." >&2
     echo "Another module likely owns them. Disable it or restore 0644 on /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq." >&2
@@ -208,6 +233,8 @@ custom_key_valid() {
     SUGOV_UP_RATE_LIMIT_US|SUGOV_DOWN_RATE_LIMIT_US)
       [ "$_v" = "-1" ] && return 0
       is_uint "$_v" && [ "$_v" -ge 10 ] && [ "$_v" -le 10000 ] ;;
+    PROTECT_AUDIO)
+      case "$_v" in 0|1) return 0 ;; *) return 1 ;; esac ;;
     *) return 1 ;;
   esac
 }
@@ -268,7 +295,7 @@ config_key_valid() {
   case "$_k" in
     CURRENT_PROFILE)
       case "$_v" in battery_saver|smartherm|balanced|performance|gaming|custom) return 0 ;; *) return 1 ;; esac ;;
-    ENABLE_CPU_TWEAKS|ENABLE_GPU_TWEAKS|ENABLE_IO_TWEAKS|ENABLE_VM_TWEAKS|ENABLE_THERMAL_GUARD|BACKUP_ON_APPLY)
+    ENABLE_CPU_TWEAKS|ENABLE_GPU_TWEAKS|ENABLE_IO_TWEAKS|ENABLE_VM_TWEAKS|ENABLE_THERMAL_GUARD|BACKUP_ON_APPLY|OVERRIDE_CONFLICTS)
       case "$_v" in 0|1) return 0 ;; *) return 1 ;; esac ;;
     ENABLE_RAM_RELIEF|NIGHT_LEAN)
       case "$_v" in 0|1) return 0 ;; *) return 1 ;; esac ;;
@@ -284,6 +311,23 @@ config_key_valid() {
       is_uint "$_v" && [ "$_v" -ge 35 ] && [ "$_v" -le 60 ] ;;
     THERMAL_GUARD_RECOVER_C)
       is_uint "$_v" && [ "$_v" -ge 30 ] && [ "$_v" -le 55 ] ;;
+    THERMAL_GUARD_SKIN_MAX_C)
+      is_uint "$_v" && [ "$_v" -ge 35 ] && [ "$_v" -le 60 ] ;;
+    THERMAL_GUARD_SKIN_RECOVER_C)
+      is_uint "$_v" && [ "$_v" -ge 30 ] && [ "$_v" -le 55 ] ;;
+    THERMAL_GUARD_SOC_MAX_C)
+      is_uint "$_v" && [ "$_v" -ge 60 ] && [ "$_v" -le 110 ] ;;
+    THERMAL_GUARD_SOC_RECOVER_C)
+      is_uint "$_v" && [ "$_v" -ge 55 ] && [ "$_v" -le 105 ] ;;
+    THERMAL_GUARD_RATE_LIMIT_S)
+      is_uint "$_v" && [ "$_v" -ge 10 ] && [ "$_v" -le 3600 ] ;;
+    THERMAL_GUARD_SKIN_ZONE)
+      case "$_v" in auto) return 0 ;; esac
+      printf '%s' "$_v" | grep -qE '^[A-Za-z0-9_.-]{1,32}$' ;;
+    THERMAL_OWNERSHIP)
+      case "$_v" in cooperative|aggressive) return 0 ;; *) return 1 ;; esac ;;
+    FORCE_CPU_CAP)
+      case "$_v" in 0|1) return 0 ;; *) return 1 ;; esac ;;
     *) return 1 ;;
   esac
 }
@@ -424,6 +468,32 @@ cmd_relief() {
   esac
 }
 
+cmd_modem() {
+  modem_diagnostics
+}
+
+cmd_trace() {
+  need_root
+  _minutes=3; _out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --minutes)
+        [ $# -ge 2 ] || { echo "trace: --minutes needs a value" >&2; return 2; }
+        _minutes="$2"; shift 2 ;;
+      --out)
+        [ $# -ge 2 ] || { echo "trace: --out needs a path" >&2; return 2; }
+        _out="$2"; shift 2 ;;
+      *) echo "usage: thermalcore trace [--minutes 1..5] [--out FILE]" >&2; return 2 ;;
+    esac
+  done
+  if ! is_uint "$_minutes" || [ "$_minutes" -lt 1 ] || [ "$_minutes" -gt 5 ]; then
+    echo "trace: --minutes must be 1..5" >&2
+    return 2
+  fi
+  init_default_config
+  trace_run "$_minutes" "$_out"
+}
+
 cmd_log() {
   if [ "$1" = "clear" ]; then
     : > "$THERMALCORE_LOG_DIR/thermalcore.log" 2>/dev/null
@@ -495,6 +565,8 @@ case "$1" in
   guard)    shift; cmd_guard "$@" ;;
   relief)   shift; cmd_relief "$@" ;;
   daemon)   shift; cmd_daemon "$@" ;;
+  modem)    shift; cmd_modem "$@" ;;
+  trace)    shift; cmd_trace "$@" ;;
   log)      shift; cmd_log "$@" ;;
   doctor)   cmd_doctor ;;
   version|--version) printf 'ThermalCore %s (ridhzxlabs)\n' "$(grep -m1 '^version=' "$THERMALCORE_MODDIR/module.prop" | cut -d= -f2)" ;;

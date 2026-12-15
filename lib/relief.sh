@@ -88,7 +88,14 @@ relief_in_night_window() {
 # ---------------------------------------------------------------------------
 # VM actions (respect the user's VM tuning domain switch)
 # ---------------------------------------------------------------------------
-relief_vm_ok() { [ "$(config_get ENABLE_VM_TWEAKS)" != "0" ]; }
+relief_vm_ok() {
+  [ "$(config_get ENABLE_VM_TWEAKS)" != "0" ] || return 1
+  conflict_domains 2>/dev/null
+  case " ${_CD:-} " in
+    *" vm "*) return 1 ;;
+  esac
+  return 0
+}
 
 relief_apply_relief() {
   relief_vm_ok || return 1

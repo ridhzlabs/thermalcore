@@ -18,6 +18,7 @@ THERMALCORE_CUSTOM_CONF="$THERMALCORE_DATA/custom.conf"
 THERMALCORE_DETECT_CACHE="$THERMALCORE_DATA/detect.cache"
 THERMALCORE_GUARD_PID="$THERMALCORE_DATA/guard.pid"
 THERMALCORE_GUARD_STATE="$THERMALCORE_DATA/guard.state"
+THERMALCORE_APPLIED_STATE="$THERMALCORE_DATA/applied.state"
 THERMALCORE_CPU_STAT_CACHE="$THERMALCORE_DATA/.cpu_stat"
 THERMALCORE_CR=$'\r'
 THERMALCORE_TAB=$'\t' 
@@ -70,6 +71,14 @@ read_val() {
 # ---------------------------------------------------------------------------
 write_file() {
   _wf_path="$THERMALCORE_SYSROOT$1"
+  if [ "${THERMALCORE_DRYRUN:-0}" = "1" ]; then
+    if [ -f "$_wf_path" ] && [ -w "$_wf_path" ]; then
+      print -r -- "PLAN write $1 $2"
+    else
+      print -r -- "PLAN skip $1 (unavailable)"
+    fi
+    return 0
+  fi
   [ -f "$_wf_path" ] || return 1
   [ -w "$_wf_path" ] || return 1
   print -r -- "$2" > "$_wf_path" 2>/dev/null
@@ -158,7 +167,7 @@ json_escape_val() {
 # normalize_temp_centi CENTI - decide milli/deci/plain °C -> prints "xx.x"
 # Accepts raw integer: >=1000 => millidegree, >=100 => decidegree, else degree
 # ---------------------------------------------------------------------------
-temp_tenths() {
+temp_tenths_val() {
   _tt_v="$1"
   is_int "$_tt_v" || return 1
   case "$_tt_v" in
@@ -173,22 +182,35 @@ temp_tenths() {
     _tt_t=$(( _tt_abs * 10 ))
   fi
   [ "$_tt_neg" = 1 ] && _tt_t=$(( -_tt_t ))
-  print -r -- "$_tt_t"
+  _TT="$_tt_t"
+  return 0
 }
 
-tenths_to_c() {
+temp_tenths() {
+  temp_tenths_val "$1" || return 1
+  print -r -- "$_TT"
+}
+
+tenths_to_c_val() {
   _tc_t="$1"
   if [ "$_tc_t" -lt 0 ]; then
     _tc_a=$(( -_tc_t )); _tc_s="-"
   else
     _tc_a="$_tc_t"; _tc_s=""
   fi
-  print -r -- "${_tc_s}$(( _tc_a / 10 )).$(( _tc_a % 10 ))"
+  _TC="${_tc_s}$(( _tc_a / 10 )).$(( _tc_a % 10 ))"
+  return 0
+}
+
+tenths_to_c() {
+  tenths_to_c_val "$1"
+  print -r -- "$_TC"
 }
 
 normalize_temp() {
-  _nt_t="$(temp_tenths "$1")" || { print -r -- '0.0'; return 1; }
-  tenths_to_c "$_nt_t"
+  temp_tenths_val "$1" || { print -r -- '0.0'; return 1; }
+  tenths_to_c_val "$_TT"
+  print -r -- "$_TC"
 }
 
 # freq_pct CUR MAX -> integer percent (scaled to kHz: safe on 32-bit shells)

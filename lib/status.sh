@@ -54,8 +54,8 @@ cpu_usage_pct() {
 # temp_plausible RAW_CENTI - 0 when within a sane sensor range
 # ---------------------------------------------------------------------------
 temp_plausible() {
-  _tp_t="$(temp_tenths "$1")" || return 1
-  [ "$_tp_t" -gt -500 ] && [ "$_tp_t" -lt 1100 ]
+  temp_tenths_val "$1" || return 1
+  [ "$_TT" -gt -500 ] && [ "$_TT" -lt 1100 ]
 }
 
 # ---------------------------------------------------------------------------
@@ -212,14 +212,23 @@ _gpu_json() {
 
 # ---------------------------------------------------------------------------
 # guard_state_file - path helper
+# guard_write_state TRIGGERED BATTERY_C REASON [SKIN_C SOC_C LAST_ACTION NOW]
 # ---------------------------------------------------------------------------
 guard_write_state() {
+  _gws_triggered="$1"; _gws_bat="$2"; _gws_reason="$3"
+  _gws_skin="${4:-}"; _gws_soc="${5:-}"
+  _gws_last="${6:-0}"; is_uint "$_gws_last" || _gws_last=0
+  _gws_now="${7:-}"
+  is_uint "$_gws_now" || _gws_now="$(now_ts)"
   init_dirs
   cat > "$THERMALCORE_GUARD_STATE.tmp" <<EOF
-triggered=$1
-last_check=$(now_ts)
-battery_c=$2
-reason=$3
+triggered=$_gws_triggered
+last_check=$_gws_now
+battery_c=$_gws_bat
+skin_c=$_gws_skin
+soc_c=$_gws_soc
+last_action=$_gws_last
+reason=$_gws_reason
 EOF
   mv "$THERMALCORE_GUARD_STATE.tmp" "$THERMALCORE_GUARD_STATE"
   chmod 0644 "$THERMALCORE_GUARD_STATE"
@@ -261,7 +270,85 @@ battery_temp_c() {
 }
 
 # ---------------------------------------------------------------------------
-# guard_mitigate - emergency cap when overheating (cpufreq only, reversible)
+# guard_sample_temps - read all thermal zones once; sets skin/soc tenths:
+#   _GT_SKIN_T _GT_SKIN_SRC _GT_SOC_T _GT_SOC_SRC (empty when unavailable)
+# skin priority: override > *skin* > ap_ntc > other *ntc* (not charger/PA/modem)
+# soc: hottest zone matching *soc* or *tsens*
+# ---------------------------------------------------------------------------
+guard_sample_temps() {
+  _GT_SKIN_T=""; _GT_SOC_T=""; _GT_SKIN_SRC=""; _GT_SOC_SRC=""
+  _gsx_skin_rank=99
+  _gsx_override="${THERMALCORE_GUARD_SKIN_ZONE:-$(config_get THERMAL_GUARD_SKIN_ZONE 2>/dev/null)}"
+  case "$_gsx_override" in ''|auto|AUTO) _gsx_override="" ;; esac
+  for _gsx_z in "$THERMALCORE_SYSROOT/sys/class/thermal"/thermal_zone*; do
+    [ -d "$_gsx_z" ] || continue
+    _gsx_idx="${_gsx_z##*thermal_zone}"
+    case "$_gsx_idx" in (*[!0-9]*) continue ;; esac
+    read_val "/sys/class/thermal/thermal_zone$_gsx_idx/type"; _gsx_type="$_RV"
+    read_val "/sys/class/thermal/thermal_zone$_gsx_idx/temp"; _gsx_raw="$_RV"
+    is_int "$_gsx_raw" || continue
+    temp_plausible "$_gsx_raw" || continue
+    temp_tenths_val "$_gsx_raw" || continue
+    _gsx_t="$_TT"
+    _gsx_rank=99
+    if [ -n "$_gsx_override" ]; then
+      case "$_gsx_override" in
+        "$_gsx_idx"|"$_gsx_type") _gsx_rank=0 ;;
+      esac
+    fi
+    if [ "$_gsx_rank" != "0" ]; then
+      case "$_gsx_type" in
+        *[Ss][Kk][Ii][Nn]*) _gsx_rank=1 ;;
+        *[Aa][Pp]_[Nn][Tt][Cc]*|*[Aa][Pp]-[Nn][Tt][Cc]*) _gsx_rank=2 ;;
+        *)
+          case "$_gsx_type" in
+            *[Nn][Tt][Cc]*)
+              case "$_gsx_type" in
+                *[Cc][Hh][Gg]*|*[Cc][Hh][Aa][Rr][Gg]*|*[Pp][Aa]*|*[Ll][Tt][Ee]*|*[Nn][Rr]*) ;;
+                *) _gsx_rank=3 ;;
+              esac ;;
+          esac ;;
+      esac
+    fi
+    if [ "$_gsx_rank" -lt "$_gsx_skin_rank" ]; then
+      _gsx_skin_rank="$_gsx_rank"
+      _GT_SKIN_T="$_gsx_t"
+      _GT_SKIN_SRC="$_gsx_type"
+    fi
+    case "$_gsx_type" in
+      *[Ss][Oo][Cc]*|*[Tt][Ss][Ee][Nn][Ss]*)
+        if [ -z "$_GT_SOC_T" ] || [ "$_gsx_t" -gt "$_GT_SOC_T" ]; then
+          _GT_SOC_T="$_gsx_t"
+          _GT_SOC_SRC="$_gsx_type"
+        fi ;;
+    esac
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# guard_effective_interval BASE - triple interval (max 300s) while screen off
+# ---------------------------------------------------------------------------
+guard_effective_interval() {
+  _gei_base="$1"; is_uint "$_gei_base" || _gei_base=30
+  [ "$_gei_base" -lt 10 ] && _gei_base=10
+  _gei_screen=255
+  if command -v relief_screen >/dev/null 2>&1; then
+    relief_screen
+    _gei_screen="${_SCREEN:-255}"
+  fi
+  if [ "$_gei_screen" = "0" ]; then
+    _gei_eff=$(( _gei_base * 3 ))
+    [ "$_gei_eff" -gt 300 ] && _gei_eff=300
+  else
+    _gei_eff="$_gei_base"
+  fi
+  print -r -- "$_gei_eff"
+}
+
+# ---------------------------------------------------------------------------
+# guard_mitigate - emergency cap when overheating (cpufreq only, reversible).
+# Lower-only: never raises a cap that is already at/below the target.
 # ---------------------------------------------------------------------------
 guard_mitigate() {
   _reason="$1"
@@ -275,22 +362,125 @@ guard_mitigate() {
     _target="$(pct_value "$_cmax" 70)"
     _snap="$(pick_freq "/sys/devices/system/cpu/cpufreq/$_base/scaling_available_frequencies" "$_target")"
     is_uint "$_snap" || _snap="$_target"
+    _cur_max="$(read_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_max_freq")"
+    if is_uint "$_cur_max" && [ "$_snap" -ge "$_cur_max" ]; then
+      log "guard: cpu[$_base] already <= cap target (${_cur_max} kHz), keeping"
+      continue
+    fi
     _cur_min="$(read_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_min_freq")"
     is_uint "$_cur_min" && [ "$_snap" -lt "$_cur_min" ] && write_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_min_freq" "${_cmin:-0}"
-    write_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_max_freq" "$_snap"
+    if write_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_max_freq" "$_snap"; then
+      applied_record "cpu_${_base}_max" "$_snap"
+    fi
   done
   _gp="$(_gpu_paths 2>/dev/null)" && {
     _kind="${_gp%%	*}"; _dir="${_gp#*	}"
     if [ "$_kind" = "devfreq" ]; then
       _absmax="$(cat "$(spath "${_dir}/available_frequencies")" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -n | tail -n 1)"
-      [ -n "$_absmax" ] && {
+      if [ -n "$_absmax" ]; then
         _target="$(pct_value "$_absmax" 60)"
         _snap="$(pick_freq "${_dir}/available_frequencies" "$_target")"
         is_uint "$_snap" || _snap="$_target"
-        write_file "${_dir}/max_freq" "$_snap"
-      }
+        _cur_max="$(read_file "${_dir}/max_freq")"
+        if is_uint "$_cur_max" && [ "$_snap" -ge "$_cur_max" ]; then
+          log "guard: gpu already <= cap target (${_cur_max} Hz), keeping"
+        else
+          write_file "${_dir}/max_freq" "$_snap"
+        fi
+      fi
     fi
   }
+}
+
+# ---------------------------------------------------------------------------
+# guard_tick - one guard evaluation (skin + SoC + battery, hysteresis, rate limit)
+# ---------------------------------------------------------------------------
+guard_tick() {
+  _gt_now="$(now_ts)"
+  _gt_triggered="$(config_get triggered "$THERMALCORE_GUARD_STATE" 2>/dev/null)"
+  is_uint "$_gt_triggered" || _gt_triggered=0
+  _gt_last_action="$(config_get last_action "$THERMALCORE_GUARD_STATE" 2>/dev/null)"
+  is_uint "$_gt_last_action" || _gt_last_action=0
+  _gt_bat_max="$(config_get THERMAL_GUARD_BATTERY_MAX_C)"; is_uint "$_gt_bat_max" || _gt_bat_max=45
+  _gt_bat_rec="$(config_get THERMAL_GUARD_RECOVER_C)"; is_uint "$_gt_bat_rec" || _gt_bat_rec=42
+  _gt_skin_max="$(config_get THERMAL_GUARD_SKIN_MAX_C)"; is_uint "$_gt_skin_max" || _gt_skin_max=43
+  _gt_skin_rec="$(config_get THERMAL_GUARD_SKIN_RECOVER_C)"; is_uint "$_gt_skin_rec" || _gt_skin_rec=41
+  _gt_soc_max="$(config_get THERMAL_GUARD_SOC_MAX_C)"; is_uint "$_gt_soc_max" || _gt_soc_max=80
+  _gt_soc_rec="$(config_get THERMAL_GUARD_SOC_RECOVER_C)"; is_uint "$_gt_soc_rec" || _gt_soc_rec=75
+  _gt_rate="$(config_get THERMAL_GUARD_RATE_LIMIT_S)"; is_uint "$_gt_rate" || _gt_rate=60
+  [ "$_gt_rate" -lt 1 ] && _gt_rate=1
+
+  guard_sample_temps
+  _gt_bat="$(battery_temp_c)"
+  _gt_bat10=0
+  case "$_gt_bat" in
+    *.*) _gt_bi="${_gt_bat%%.*}"; _gt_bf="${_gt_bat#*.}"; _gt_bf="${_gt_bf%${_gt_bf#?}}" ;;
+    *)   _gt_bi="${_gt_bat:-0}"; _gt_bf=0 ;;
+  esac
+  case "$_gt_bi" in
+    -*) _gt_bneg=1; _gt_bi="${_gt_bi#-}" ;;
+    *)  _gt_bneg=0 ;;
+  esac
+  is_uint "$_gt_bi" || _gt_bi=0
+  is_uint "$_gt_bf" || _gt_bf=0
+  _gt_bat10=$(( _gt_bi * 10 + _gt_bf ))
+  [ "$_gt_bneg" = "1" ] && _gt_bat10=$(( -_gt_bat10 ))
+
+  _gt_skin_txt=""
+  if [ -n "$_GT_SKIN_T" ]; then tenths_to_c_val "$_GT_SKIN_T"; _gt_skin_txt="$_TC"; fi
+  _gt_soc_txt=""
+  if [ -n "$_GT_SOC_T" ]; then tenths_to_c_val "$_GT_SOC_T"; _gt_soc_txt="$_TC"; fi
+
+  _gt_over=0; _gt_calm=1; _gt_reason=""
+  if [ "$_gt_bat10" -ge $(( _gt_bat_max * 10 )) ]; then
+    _gt_over=1; _gt_reason="${_gt_reason}battery ${_gt_bat}C>=${_gt_bat_max}C; "
+  fi
+  [ "$_gt_bat10" -gt $(( _gt_bat_rec * 10 )) ] && _gt_calm=0
+  if [ -n "$_GT_SKIN_T" ]; then
+    if [ "$_GT_SKIN_T" -ge $(( _gt_skin_max * 10 )) ]; then
+      _gt_over=1; _gt_reason="${_gt_reason}skin ${_gt_skin_txt}C>=${_gt_skin_max}C; "
+    fi
+    [ "$_GT_SKIN_T" -gt $(( _gt_skin_rec * 10 )) ] && _gt_calm=0
+  fi
+  if [ -n "$_GT_SOC_T" ]; then
+    if [ "$_GT_SOC_T" -ge $(( _gt_soc_max * 10 )) ]; then
+      _gt_over=1; _gt_reason="${_gt_reason}soc ${_gt_soc_txt}C>=${_gt_soc_max}C; "
+    fi
+    [ "$_GT_SOC_T" -gt $(( _gt_soc_rec * 10 )) ] && _gt_calm=0
+  fi
+  str_trim "$_gt_reason"; _gt_reason="$_ST"
+  _gt_reason="${_gt_reason%; }"
+
+  if [ "$_gt_over" = "1" ]; then
+    if [ "$_gt_triggered" != "1" ]; then
+      _gt_elapsed=$(( _gt_now - _gt_last_action ))
+      if [ "$_gt_last_action" = "0" ] || [ "$_gt_elapsed" -ge "$_gt_rate" ] || [ "$_gt_elapsed" -lt 0 ]; then
+        log "guard: TRIGGER ($_gt_reason)"
+        guard_mitigate "$_gt_reason"
+        guard_write_state 1 "$_gt_bat" "$_gt_reason" "$_gt_skin_txt" "$_gt_soc_txt" "$_gt_now" "$_gt_now"
+      else
+        guard_write_state 0 "$_gt_bat" "rate-limited: $_gt_reason" "$_gt_skin_txt" "$_gt_soc_txt" "$_gt_last_action" "$_gt_now"
+      fi
+    else
+      guard_write_state 1 "$_gt_bat" "$_gt_reason" "$_gt_skin_txt" "$_gt_soc_txt" "$_gt_last_action" "$_gt_now"
+    fi
+  elif [ "$_gt_calm" = "1" ]; then
+    if [ "$_gt_triggered" = "1" ]; then
+      _gt_elapsed=$(( _gt_now - _gt_last_action ))
+      if [ "$_gt_elapsed" -ge "$_gt_rate" ] || [ "$_gt_elapsed" -lt 0 ]; then
+        log "guard: recovered (skin=${_gt_skin_txt:-n/a}C soc=${_gt_soc_txt:-n/a}C battery=${_gt_bat}C), re-applying '$(current_profile)'"
+        apply_profile "$(current_profile)" >/dev/null 2>&1
+        guard_write_state 0 "$_gt_bat" "recovered" "$_gt_skin_txt" "$_gt_soc_txt" "$_gt_now" "$_gt_now"
+      else
+        guard_write_state 1 "$_gt_bat" "recover-rate-limited" "$_gt_skin_txt" "$_gt_soc_txt" "$_gt_last_action" "$_gt_now"
+      fi
+    else
+      guard_write_state 0 "$_gt_bat" "ok" "$_gt_skin_txt" "$_gt_soc_txt" "$_gt_last_action" "$_gt_now"
+    fi
+  else
+    guard_write_state "$_gt_triggered" "$_gt_bat" "$( [ "$_gt_triggered" = "1" ] && echo holding || echo ok )" \
+      "$_gt_skin_txt" "$_gt_soc_txt" "$_gt_last_action" "$_gt_now"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -304,29 +494,9 @@ guard_loop() {
     [ "$_en" = "0" ] && { log "guard: disabled via config, exiting"; rm -f "$THERMALCORE_GUARD_PID"; return 0; }
     _int="$(config_get THERMAL_GUARD_INTERVAL)"; is_uint "$_int" || _int=30
     [ "$_int" -lt 10 ] && _int=10
-    _max_c="$(config_get THERMAL_GUARD_BATTERY_MAX_C)"; is_uint "$_max_c" || _max_c=45
-    _rec_c="$(config_get THERMAL_GUARD_RECOVER_C)"; is_uint "$_rec_c" || _rec_c=42
-    _bat="$(battery_temp_c)"
-    _triggered="$(config_get triggered "$THERMALCORE_GUARD_STATE" 2>/dev/null)"
-
-    if awk -v b="$_bat" -v m="$_max_c" 'BEGIN{ exit !(b >= m) }'; then
-      if [ "$_triggered" != "1" ]; then
-        guard_mitigate "battery ${_bat}C >= ${_max_c}C"
-        guard_write_state 1 "$_bat" "battery>=${_max_c}C"
-      fi
-    elif awk -v b="$_bat" -v r="$_rec_c" 'BEGIN{ exit !(b <= r) }'; then
-      if [ "$_triggered" = "1" ]; then
-        log "guard: recovered (battery ${_bat}C <= ${_rec_c}C), re-applying '$(current_profile)'"
-        _note=""
-        apply_profile "$(current_profile)" >/dev/null 2>&1
-        guard_write_state 0 "$_bat" "recovered"
-      else
-        guard_write_state 0 "$_bat" "ok"
-      fi
-    else
-      guard_write_state "${_triggered:-0}" "$_bat" "holding"
-    fi
-    sleep "$_int"
+    guard_tick
+    _eff="$(guard_effective_interval "$_int")"
+    sleep "$_eff"
   done
 }
 
@@ -366,42 +536,94 @@ guard_stop() {
 }
 
 # ---------------------------------------------------------------------------
-# status_conflicts - report-only detection of other tuning/thermal modules.
-# Never touches them; surfaced to the WebUI as a passive warning.
+# conflict_modules - print "ID|DOMAINS" for other tuning/thermal modules.
+# Domains: thermal | cpu | vm | io.  Read-only; never touches other modules.
 # Directories can be overridden via THERMALCORE_MODULES_DIR (for testing).
+# ---------------------------------------------------------------------------
+conflict_modules() {
+  _cm_dirs="${THERMALCORE_MODULES_DIR:-/data/adb/modules /data/adb/ksu/modules}"
+  _cm_seen=" "
+  for _cm_base in $_cm_dirs; do
+    [ -d "$_cm_base" ] || continue
+    for _cm_p in "$_cm_base"/*/module.prop; do
+      [ -f "$_cm_p" ] || continue
+      _cm_id=""; _cm_nm=""; _cm_ds=""; _cm_n=0
+      while IFS= read -r _cm_l && [ "$_cm_n" -lt 12 ]; do
+        _cm_n=$((_cm_n + 1))
+        case "$_cm_l" in
+          id=*)          _cm_id="${_cm_l#id=}" ;;
+          name=*)        _cm_nm="${_cm_l#name=}" ;;
+          description=*) _cm_ds="${_cm_l#description=}" ;;
+        esac
+      done < "$_cm_p"
+      [ "$_cm_id" = "thermal-core" ] && continue
+      [ -z "$_cm_id" ] && continue
+      case "$_cm_seen" in *" $_cm_id "*) continue ;; esac
+      _cm_all="$(print -nr -- "$_cm_id $_cm_nm $_cm_ds" | tr 'A-Z' 'a-z')"
+      _cm_dom=""
+      case "$_cm_all" in
+        *thermal*|*thermald*|*cool*|*frigus*|*ppm*) _cm_dom="$_cm_dom thermal" ;;
+      esac
+      case "$_cm_all" in
+        *governor*|*godspeed*|*magnetar*|*lspeed*|*overclock*|*ucc*|*cpu*|*cpufreq*|*neobattery*) _cm_dom="$_cm_dom cpu" ;;
+      esac
+      case "$_cm_all" in
+        *frosty*|*"kernel tweak"*|*"ram optimizer"*|*swappiness*|*vfs*|*zram*|*lmk*|*memory*|*ram*|*watermark*|*vm*) _cm_dom="$_cm_dom vm" ;;
+      esac
+      case "$_cm_all" in
+        *frosty*|*"kernel tweak"*|*scheduler*|*i/o*|*"io tweak"*|*read_ahead*|*readahead*|*block*) _cm_dom="$_cm_dom io" ;;
+      esac
+      if [ -z "$_cm_dom" ]; then
+        case "$_cm_all" in
+          *doze*|*saver*|*perf*) _cm_dom="cpu" ;;
+        esac
+      fi
+      [ -n "$_cm_dom" ] || continue
+      str_trim "$_cm_dom"; _cm_dom="$_ST"
+      _cm_seen="$_cm_seen$_cm_id "
+      print -r -- "$_cm_id|$_cm_dom"
+    done
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# conflict_domains - sets _CD (space separated active domains) and _CD_IDS.
+# Respects OVERRIDE_CONFLICTS=1 to force-write shared knobs.
+# ---------------------------------------------------------------------------
+conflict_domains() {
+  _CD=""; _CD_IDS=""
+  case "${OVERRIDE_CONFLICTS:-$(config_get OVERRIDE_CONFLICTS 2>/dev/null)}" in
+    1|true|on) return 0 ;;
+  esac
+  while IFS='|' read -r _cd_id _cd_dom; do
+    [ -z "$_cd_id" ] && continue
+    _CD_IDS="${_CD_IDS:+$_CD_IDS,}$_cd_id"
+    for _cd_d in $_cd_dom; do
+      case " $_CD " in *" $_cd_d "*) ;; *) _CD="$_CD $_cd_d" ;; esac
+    done
+  done <<EOF
+$(conflict_modules)
+EOF
+  str_trim "$_CD"; _CD="$_ST"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# status_conflicts - report-only list of other tuning/thermal module ids.
+# Never touches them; surfaced to the WebUI as a passive warning.
 # ---------------------------------------------------------------------------
 status_conflicts() {
   _SC_OUT="[]"
-  _sc_list=""
-  _sc_dirs="${THERMALCORE_MODULES_DIR:-/data/adb/modules /data/adb/ksu/modules}"
-  for _sc_base in $_sc_dirs; do
-    [ -d "$_sc_base" ] || continue
-    for _sc_p in "$_sc_base"/*/module.prop; do
-      [ -f "$_sc_p" ] || continue
-      _sc_id=""; _sc_nm=""; _sc_ds=""; _sc_n=0
-      while IFS= read -r _sc_l && [ "$_sc_n" -lt 12 ]; do
-        _sc_n=$((_sc_n + 1))
-        case "$_sc_l" in
-          id=*)          _sc_id="${_sc_l#id=}" ;;
-          name=*)        _sc_nm="${_sc_l#name=}" ;;
-          description=*) _sc_ds="${_sc_l#description=}" ;;
-        esac
-      done < "$_sc_p"
-      [ "$_sc_id" = "thermal-core" ] && continue
-      [ -z "$_sc_id" ] && continue
-      case ",${_sc_list}," in *",${_sc_id},"*) continue ;; esac
-      case "${_sc_id} ${_sc_nm} ${_sc_ds}" in
-        *[Tt]hermal*|*[Cc]ool*|*governor*|*[Gg]odspeed*|*[Mm]agnetar*|*[Ll]speed*|*[Ff]rigus*|*[Oo]verclock*|*[Uu]CC*|*[Nn]eo*|*[Bb]attery*|*[Ff]rosty*|*[Dd]oze*|*[Ss]aver*|*ppm*)
-          _sc_list="$_sc_list ${_sc_id}" ;;
-      esac
-    done
-  done
   _sc_json=""; _sc_count=0
-  for _sc_id in $_sc_list; do
+  while IFS='|' read -r _sc_id _sc_dom; do
+    [ -z "$_sc_id" ] && continue
     [ "$_sc_count" -ge 8 ] && break
     json_escape_val "$_sc_id"; _sc_json="$_sc_json\"$_JE\","
     _sc_count=$((_sc_count + 1))
-  done
+  done <<EOF
+$(conflict_modules)
+EOF
   case "$_sc_json" in
     "") _SC_OUT="[]" ;;
     *)  _SC_OUT="[${_sc_json%,}]" ;;
@@ -433,12 +655,20 @@ status_json() {
   esac
   is_uint "$_uptime_s" || _uptime_s=0
   _cf_guard=""; _cf_gint=""; _cf_gmax=""; _cf_tcpu=""; _cf_tgpu=""; _cf_tio=""; _cf_tvm=""
+  _cf_skmax=""; _cf_skrec=""; _cf_somax=""; _cf_sorec=""; _cf_own=""; _cf_grate=""; _cf_ovr=""
   if [ -f "$THERMALCORE_STATE_FILE" ]; then
     while IFS= read -r _cl; do
       case "$_cl" in
         ENABLE_THERMAL_GUARD=*)        _cf_guard="${_cl#*=}" ;;
         THERMAL_GUARD_INTERVAL=*)      _cf_gint="${_cl#*=}" ;;
         THERMAL_GUARD_BATTERY_MAX_C=*) _cf_gmax="${_cl#*=}" ;;
+        THERMAL_GUARD_SKIN_MAX_C=*)    _cf_skmax="${_cl#*=}" ;;
+        THERMAL_GUARD_SKIN_RECOVER_C=*) _cf_skrec="${_cl#*=}" ;;
+        THERMAL_GUARD_SOC_MAX_C=*)     _cf_somax="${_cl#*=}" ;;
+        THERMAL_GUARD_SOC_RECOVER_C=*) _cf_sorec="${_cl#*=}" ;;
+        THERMAL_GUARD_RATE_LIMIT_S=*)  _cf_grate="${_cl#*=}" ;;
+        THERMAL_OWNERSHIP=*)           _cf_own="${_cl#*=}" ;;
+        OVERRIDE_CONFLICTS=*)          _cf_ovr="${_cl#*=}" ;;
         ENABLE_CPU_TWEAKS=*)           _cf_tcpu="${_cl#*=}" ;;
         ENABLE_GPU_TWEAKS=*)           _cf_tgpu="${_cl#*=}" ;;
         ENABLE_IO_TWEAKS=*)            _cf_tio="${_cl#*=}" ;;
@@ -447,12 +677,15 @@ status_json() {
     done < "$THERMALCORE_STATE_FILE"
   fi
   [ "$_cf_guard" = "0" ] && _guard_bool=false || _guard_bool=true
-  _guard_trig=""; _guard_last=""
+  _guard_trig=""; _guard_last=""; _guard_skin_c=""; _guard_soc_c=""; _guard_reason=""
   if [ -f "$THERMALCORE_GUARD_STATE" ]; then
     while IFS= read -r _gl; do
       case "$_gl" in
         triggered=*)  _guard_trig="${_gl#*=}" ;;
         last_check=*) _guard_last="${_gl#*=}" ;;
+        skin_c=*)     _guard_skin_c="${_gl#*=}" ;;
+        soc_c=*)      _guard_soc_c="${_gl#*=}" ;;
+        reason=*)     _guard_reason="${_gl#*=}" ;;
       esac
     done < "$THERMALCORE_GUARD_STATE"
   fi
@@ -460,6 +693,30 @@ status_json() {
   is_uint "$_guard_last" || _guard_last=0
   _guard_int="$_cf_gint"; is_uint "$_guard_int" || _guard_int=30
   _guard_max="$_cf_gmax"; is_uint "$_guard_max" || _guard_max=45
+  _guard_skmax="$_cf_skmax"; is_uint "$_guard_skmax" || _guard_skmax=43
+  _guard_skrec="$_cf_skrec"; is_uint "$_guard_skrec" || _guard_skrec=41
+  _guard_somax="$_cf_somax"; is_uint "$_guard_somax" || _guard_somax=80
+  _guard_sorec="$_cf_sorec"; is_uint "$_guard_sorec" || _guard_sorec=75
+  _guard_rate="$_cf_grate"; is_uint "$_guard_rate" || _guard_rate=60
+  [ "$_cf_ovr" = "1" ] && _ovr_bool=true || _ovr_bool=false
+  case "$_guard_skin_c" in ''|*[!0-9.-]*) _guard_skin_c=0 ;; esac
+  case "$_guard_soc_c" in ''|*[!0-9.-]*) _guard_soc_c=0 ;; esac
+  case "$_cf_own" in cooperative|aggressive) ;; *) _cf_own=cooperative ;; esac
+  _as_u=0; _as_o=0; _as_j=0; _as_ts=0
+  if [ -f "$THERMALCORE_DATA/audio.state" ]; then
+    while IFS= read -r _al; do
+      case "$_al" in
+        underruns=*)    _as_u="${_al#*=}" ;;
+        overruns=*)     _as_o="${_al#*=}" ;;
+        jitter_max_ms=*) _as_j="${_al#*=}" ;;
+        ts=*)           _as_ts="${_al#*=}" ;;
+      esac
+    done < "$THERMALCORE_DATA/audio.state"
+  fi
+  is_uint "$_as_u" || _as_u=0
+  is_uint "$_as_o" || _as_o=0
+  is_uint "$_as_ts" || _as_ts=0
+  case "$_as_j" in ''|*[!0-9.-]*) _as_j=0 ;; esac
   _last_backup="$(backup_latest)"
   [ "$_cf_tcpu" = "0" ] && _t_cpu_b=false || _t_cpu_b=true
   [ "$_cf_tgpu" = "0" ] && _t_gpu_b=false || _t_gpu_b=true
@@ -530,7 +787,7 @@ status_json() {
   _nl_bool="$(config_get NIGHT_LEAN)";        [ "${_nl_bool:-1}" = "0" ] && _nl_bool=false || _nl_bool=true
   status_conflicts
 
-  json_escape_val "${_modver:-2.7.0}"; _jv_modver="$_JE"
+  json_escape_val "${_modver:-2.8.0}"; _jv_modver="$_JE"
   json_escape_val "$_learning"; _jv_learning="$_JE"
   json_escape_val "$_debug"; _jv_debug="$_JE"
   json_escape_val "${_last_backup:-none}"; _jv_backup="$_JE"
@@ -548,6 +805,8 @@ status_json() {
   json_escape_val "${_bhealth:-unknown}"; _jv_bhealth="$_JE"
   json_escape_val "${ZONES_MAX_TYPE:-n/a}"; _jv_max_type="$_JE"
   json_escape_val "$_rmode"; _jv_rmode="$_JE"
+  json_escape_val "$_cf_own"; _jv_ownership="$_JE"
+  json_escape_val "$_guard_reason"; _jv_greason="$_JE"
 
   cat <<EOF
 {
@@ -559,9 +818,16 @@ status_json() {
     "daemon": { "pid": ${_dp:-0}, "alive": ${_dalive},
       "learning": "${_jv_learning}", "debug": "${_jv_debug}" },
     "guard": { "enabled": ${_guard_bool}, "triggered": ${_guard_tbool},
-      "battery_max_c": ${_guard_max}, "interval_s": ${_guard_int}, "last_check": ${_guard_last} },
+      "battery_max_c": ${_guard_max}, "interval_s": ${_guard_int}, "last_check": ${_guard_last},
+      "skin_max_c": ${_guard_skmax}, "skin_recover_c": ${_guard_skrec},
+      "soc_max_c": ${_guard_somax}, "soc_recover_c": ${_guard_sorec},
+      "skin_c": ${_guard_skin_c}, "soc_c": ${_guard_soc_c},
+      "rate_limit_s": ${_guard_rate}, "reason": "${_jv_greason}",
+      "ownership": "${_jv_ownership}" },
     "toggles": { "cpu": ${_t_cpu_b}, "gpu": ${_t_gpu_b}, "io": ${_t_io_b}, "vm": ${_t_vm_b} },
     "relief": { "enabled": ${_rr_bool}, "night": ${_nl_bool}, "mode": "${_jv_rmode}", "mem_avail_pct": ${_rmap} },
+    "audio": { "underruns": ${_as_u}, "overruns": ${_as_o}, "jitter_max_ms": ${_as_j}, "ts": ${_as_ts} },
+    "override_conflicts": ${_ovr_bool},
     "latest_backup": "${_jv_backup}"
   },
   "device": {
@@ -600,6 +866,200 @@ status_json() {
   "timestamp": $(now_ts)
 }
 EOF
+}
+
+# ---------------------------------------------------------------------------
+# audio_snapshot_once - one-shot FastMixer snapshot (dumpsys media.audio_flinger)
+# Writes THERMALCORE_DATA/audio.state: underruns, overruns, jitter_max_ms, ts.
+# Never runs in a loop; guarded by timeout and env overrides for tests.
+# ---------------------------------------------------------------------------
+audio_snapshot_once() {
+  [ "${THERMALCORE_AUDIO_SNAPSHOT:-1}" = "1" ] || return 0
+  _as_cmd="${THERMALCORE_DUMPSYS:-dumpsys}"
+  if [ ! -x "$_as_cmd" ]; then
+    command -v "$_as_cmd" >/dev/null 2>&1 || return 0
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    _as_out="$(timeout 3 "$_as_cmd" media.audio_flinger 2>/dev/null | grep -aE 'FastMixer.*underruns=|FastMixer Timestamp stats:' | head -n 4)"
+  else
+    _as_out="$("$_as_cmd" media.audio_flinger 2>/dev/null | grep -aE 'FastMixer.*underruns=|FastMixer Timestamp stats:' | head -n 4)"
+  fi
+  init_dirs
+  _as_u=""; _as_o=""; _as_j=""
+  if [ -n "$_as_out" ]; then
+    _as_line="$(printf '%s\n' "$_as_out" | grep -a 'underruns=' | head -n 1)"
+    _as_u="$(printf '%s\n' "$_as_line" | sed -n 's/.*underruns=\([0-9][0-9]*\).*/\1/p')"
+    _as_o="$(printf '%s\n' "$_as_line" | sed -n 's/.*overruns=\([0-9][0-9]*\).*/\1/p')"
+    _as_j="$(printf '%s\n' "$_as_out" | sed -n 's/.*jitterMs([^)]*max=\([0-9.-][0-9.-]*\).*/\1/p' | head -n 1)"
+  fi
+  is_uint "$_as_u" || _as_u=0
+  is_uint "$_as_o" || _as_o=0
+  [ -n "$_as_j" ] || _as_j=0
+  cat > "$THERMALCORE_DATA/audio.state.tmp" <<EOF
+underruns=$_as_u
+overruns=$_as_o
+jitter_max_ms=$_as_j
+ts=$(now_ts)
+EOF
+  mv "$THERMALCORE_DATA/audio.state.tmp" "$THERMALCORE_DATA/audio.state"
+  chmod 0644 "$THERMALCORE_DATA/audio.state"
+  log "audio: snapshot underruns=$_as_u overruns=$_as_o jitter_max_ms=$_as_j"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# modem_network_type - current gsm.network.type (env override for tests)
+# ---------------------------------------------------------------------------
+modem_network_type() {
+  if [ -n "${THERMALCORE_GSM_NETWORK_TYPE:-}" ]; then
+    print -r -- "$THERMALCORE_GSM_NETWORK_TYPE"
+    return 0
+  fi
+  prop_get gsm.network.type unknown
+}
+
+# ---------------------------------------------------------------------------
+# modem_diagnostics - read-only, privacy-filtered radio diagnostics.
+# Outputs only network type, data registration, RAT, NR state and RSRP/RSRQ.
+# Never prints operator, cell id, channel, IMEI, ICCID or phone number.
+# ---------------------------------------------------------------------------
+modem_diagnostics() {
+  _md_cmd="${THERMALCORE_DUMPSYS:-dumpsys}"
+  _md_net="$(modem_network_type)"
+  _md_reg=""; _md_tech=""; _md_nr=""; _md_bw=""
+  _md_lte_rsrp=""; _md_lte_rsrq=""; _md_nr_rsrp=""; _md_nr_rsrq=""
+  _md_svc=""; _md_sig=""
+  if [ -x "$_md_cmd" ] || command -v "$_md_cmd" >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      _md_lines="$(timeout 4 "$_md_cmd" telephony.registry 2>/dev/null | grep -aE 'mServiceState=|mSignalStrength=' | head -n 6)"
+    else
+      _md_lines="$("$_md_cmd" telephony.registry 2>/dev/null | grep -aE 'mServiceState=|mSignalStrength=' | head -n 6)"
+    fi
+    _md_svc="$(printf '%s\n' "$_md_lines" | grep -a 'mServiceState=' | head -n 1)"
+    _md_sig="$(printf '%s\n' "$_md_lines" | grep -a 'mSignalStrength=' | head -n 1)"
+  fi
+  if [ -n "$_md_svc" ]; then
+    _md_reg="$(printf '%s' "$_md_svc" | grep -oE 'mDataRegState=[0-9]+\([A-Z_]+\)' | head -n 1 | sed 's/.*(\(.*\)).*/\1/')"
+    _md_tech="$(printf '%s' "$_md_svc" | grep -oE 'getRilDataRadioTechnology=[0-9]+\([A-Z0-9_]+\)' | head -n 1 | sed 's/.*(\(.*\)).*/\1/')"
+    _md_nr="$(printf '%s' "$_md_svc" | grep -oE 'nrState=[A-Za-z0-9_]+' | head -n 1 | cut -d= -f2)"
+    _md_bw="$(printf '%s' "$_md_svc" | grep -oE 'mCellBandwidths=\[[0-9,]+\]' | head -n 1)"
+  fi
+  if [ -n "$_md_sig" ]; then
+    _md_lte_line="$(printf '%s' "$_md_sig" | tr ',{}' '\n\n\n' | grep -a 'CellSignalStrengthLte' | head -n 1)"
+    _md_nr_line="$(printf '%s' "$_md_sig" | tr ',{}' '\n\n\n' | grep -aE 'SignalStrengthNr|mNr=' | head -n 1)"
+    _md_lte_rsrp="$(printf '%s' "$_md_lte_line" | grep -oE 'rsrp=-?[0-9]+' | head -n 1 | cut -d= -f2)"
+    _md_lte_rsrq="$(printf '%s' "$_md_lte_line" | grep -oE 'rsrq=-?[0-9]+' | head -n 1 | cut -d= -f2)"
+    _md_nr_rsrp="$(printf '%s' "$_md_nr_line" | grep -oE 'ssRsrp ?= ?-?[0-9]+|rsrp=-?[0-9]+' | head -n 1 | grep -oE -- '-?[0-9]+$')"
+    _md_nr_rsrq="$(printf '%s' "$_md_nr_line" | grep -oE 'ssRsrq ?= ?-?[0-9]+|rsrq=-?[0-9]+' | head -n 1 | grep -oE -- '-?[0-9]+$')"
+  fi
+  for _md_v in _md_lte_rsrp _md_lte_rsrq _md_nr_rsrp _md_nr_rsrq; do
+    eval "_md_cur=\${$_md_v}"
+    case "$_md_cur" in
+      -*) : ;;
+      *) eval "$_md_v=''" ;;
+    esac
+  done
+  [ -n "$_md_reg" ] || _md_reg="unknown"
+  [ -n "$_md_tech" ] || _md_tech="unknown"
+  print -r -- "network type   : $_md_net"
+  print -r -- "data state     : $_md_reg"
+  print -r -- "data RAT       : $_md_tech"
+  print -r -- "NR state       : ${_md_nr:-n/a}"
+  print -r -- "LTE RSRP/RSRQ  : ${_md_lte_rsrp:-n/a} / ${_md_lte_rsrq:-n/a} dBm"
+  print -r -- "NR  RSRP/RSRQ  : ${_md_nr_rsrp:-n/a} / ${_md_nr_rsrq:-n/a} dBm"
+  _md_warn=""
+  case "$_md_net" in
+    *NR*|*5G*|*nr*)
+      for _md_r in "$_md_nr_rsrp" "$_md_lte_rsrp"; do
+        case "$_md_r" in
+          -*) [ "$_md_r" -le -110 ] && _md_warn="modem-heavy" ;;
+        esac
+      done
+      ;;
+  esac
+  if [ -n "$_md_warn" ]; then
+    print -r -- "warning        : modem-heavy (NR with weak RSRP <= -110 dBm); radio may add heat/latency — change network mode manually, ThermalCore never does"
+  else
+    print -r -- "modem load hint: normal"
+  fi
+  print -r -- "note           : read-only diagnostics; no network mode or radio settings changed"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# trace helpers - lightweight CSV sampling for before/after measurements
+# ---------------------------------------------------------------------------
+trace_interval() {
+  _ti_screen=255
+  if command -v relief_screen >/dev/null 2>&1; then
+    relief_screen; _ti_screen="${_SCREEN:-255}"
+  fi
+  if [ "$_ti_screen" = "0" ]; then
+    print -r -- "${THERMALCORE_TRACE_IDLE_INTERVAL:-30}"
+  else
+    print -r -- "${THERMALCORE_TRACE_ACTIVE_INTERVAL:-5}"
+  fi
+}
+
+trace_sample_row() {
+  _ts_now="$(now_ts)"
+  guard_sample_temps
+  _ts_bat="$(battery_temp_c)"
+  _ts_skin=""; if [ -n "$_GT_SKIN_T" ]; then tenths_to_c_val "$_GT_SKIN_T"; _ts_skin="$_TC"; fi
+  _ts_soc="";  if [ -n "$_GT_SOC_T" ];  then tenths_to_c_val "$_GT_SOC_T";  _ts_soc="$_TC";  fi
+  _ts_guard="$(config_get triggered "$THERMALCORE_GUARD_STATE" 2>/dev/null)"
+  [ "$_ts_guard" = "1" ] || _ts_guard=0
+  read_val /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq; _ts_c0_cur="${_RV:-0}"
+  read_val /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq; _ts_c0_max="${_RV:-0}"
+  read_val /sys/devices/system/cpu/cpufreq/policy0/scaling_governor; _ts_c0_gov="${_RV:-unknown}"
+  read_val /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq; _ts_c4_cur="${_RV:-0}"
+  read_val /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq; _ts_c4_max="${_RV:-0}"
+  read_val /sys/devices/system/cpu/cpufreq/policy4/scaling_governor; _ts_c4_gov="${_RV:-unknown}"
+  print -r -- "$_ts_now,${_ts_skin:-},${_ts_bat},${_ts_soc:-},${_ts_guard},${_ts_c0_cur},${_ts_c0_max},${_ts_c0_gov},${_ts_c4_cur},${_ts_c4_max},${_ts_c4_gov}"
+}
+
+trace_run() {
+  _tr_min="${1:-3}"; _tr_out="${2:-}"
+  is_uint "$_tr_min" || _tr_min=3
+  init_dirs
+  [ -n "$_tr_out" ] || _tr_out="$THERMALCORE_LOG_DIR/trace-$(date +%Y%m%d-%H%M%S).csv"
+  _tr_dir="${_tr_out%/*}"
+  [ "$_tr_dir" = "$_tr_out" ] && _tr_dir="."
+  [ -d "$_tr_dir" ] || mkdir -p "$_tr_dir" 2>/dev/null
+  {
+    print -r -- "ts,skin_c,battery_c,soc_c,guard_triggered,cpu0_cur_khz,cpu0_max_khz,cpu0_governor,cpu4_cur_khz,cpu4_max_khz,cpu4_governor"
+  } > "$_tr_out" || return 1
+  _tr_start="$(now_ts)"
+  _tr_end=$(( _tr_start + _tr_min * 60 ))
+  _tr_samples=0
+  while :; do
+    trace_sample_row >> "$_tr_out"
+    _tr_samples=$((_tr_samples + 1))
+    [ "$_tr_min" = "0" ] && break
+    _tr_now="$(now_ts)"
+    [ "$_tr_now" -ge "$_tr_end" ] && break
+    _tr_iv="$(trace_interval)"
+    is_uint "$_tr_iv" || _tr_iv=5
+    [ "$_tr_iv" -lt 1 ] && _tr_iv=1
+    _tr_rem=$(( _tr_end - _tr_now ))
+    [ "$_tr_rem" -gt 0 ] && [ "$_tr_rem" -lt "$_tr_iv" ] && _tr_iv="$_tr_rem"
+    sleep "$_tr_iv"
+  done
+  if command -v audio_snapshot_once >/dev/null 2>&1; then
+    audio_snapshot_once >/dev/null 2>&1
+  fi
+  _tr_u="$(config_get underruns "$THERMALCORE_DATA/audio.state" 2>/dev/null)"
+  _tr_o="$(config_get overruns "$THERMALCORE_DATA/audio.state" 2>/dev/null)"
+  _tr_j="$(config_get jitter_max_ms "$THERMALCORE_DATA/audio.state" 2>/dev/null)"
+  {
+    print -r -- "# samples=$_tr_samples"
+    print -r -- "# audio_underruns=${_tr_u:-0}"
+    print -r -- "# audio_overruns=${_tr_o:-0}"
+    print -r -- "# audio_jitter_max_ms=${_tr_j:-0}"
+  } >> "$_tr_out"
+  print -r -- "$_tr_out"
+  log "trace: $_tr_samples sample(s) written to $_tr_out"
+  return 0
 }
 
 # ---------------------------------------------------------------------------

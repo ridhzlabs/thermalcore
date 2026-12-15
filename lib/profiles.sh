@@ -30,6 +30,15 @@ ENABLE_THERMAL_GUARD=1
 THERMAL_GUARD_INTERVAL=30
 THERMAL_GUARD_BATTERY_MAX_C=45
 THERMAL_GUARD_RECOVER_C=42
+THERMAL_GUARD_SKIN_MAX_C=43
+THERMAL_GUARD_SKIN_RECOVER_C=41
+THERMAL_GUARD_SOC_MAX_C=80
+THERMAL_GUARD_SOC_RECOVER_C=75
+THERMAL_GUARD_RATE_LIMIT_S=60
+THERMAL_GUARD_SKIN_ZONE=auto
+THERMAL_OWNERSHIP=cooperative
+FORCE_CPU_CAP=0
+OVERRIDE_CONFLICTS=0
 BACKUP_ON_APPLY=1
 EOF
     chmod 0644 "$THERMALCORE_STATE_FILE"
@@ -61,6 +70,7 @@ VM_COMPACTION_PROACTIVENESS=-1
 VM_WATERMARK_BOOST_FACTOR=-1
 SUGOV_UP_RATE_LIMIT_US=-1
 SUGOV_DOWN_RATE_LIMIT_US=-1
+PROTECT_AUDIO=0
 EOF
   chmod 0644 "$THERMALCORE_CUSTOM_CONF"
   [ "$1" = "quiet" ] || log "reset_custom_conf: custom.conf reset to defaults"
@@ -95,6 +105,7 @@ load_profile() {
   P_VM_DIRTY_RATIO=-1; P_VM_DIRTY_BACKGROUND_RATIO=-1; P_VM_COMPACTION_PROACTIVENESS=-1
   P_VM_WATERMARK_BOOST_FACTOR=-1
   P_SUGOV_UP_RATE_LIMIT_US=-1; P_SUGOV_DOWN_RATE_LIMIT_US=-1
+  P_PROTECT_AUDIO=0
 
   while IFS='=' read -r _k _v || [ -n "$_k" ]; do
     # strip CR and leading/trailing spaces (builtin only)
@@ -118,6 +129,7 @@ load_profile() {
       VM_WATERMARK_BOOST_FACTOR) P_VM_WATERMARK_BOOST_FACTOR="$_v" ;;
       SUGOV_UP_RATE_LIMIT_US) P_SUGOV_UP_RATE_LIMIT_US="$_v" ;;
       SUGOV_DOWN_RATE_LIMIT_US) P_SUGOV_DOWN_RATE_LIMIT_US="$_v" ;;
+      PROTECT_AUDIO) P_PROTECT_AUDIO="$_v" ;;
       *) ;; # unknown keys ignored (forward compatible)
     esac
   done < "$1"
@@ -143,6 +155,75 @@ enable_flag() {
   _efv="$(config_get "$1" 2>/dev/null)"
   [ "$_efv" = "0" ] && return 1
   return 0
+}
+
+# ---------------------------------------------------------------------------
+# Cooperative ownership helpers
+# ---------------------------------------------------------------------------
+# apply_cooperative_mode - 0 when lower vendor caps must be respected
+apply_cooperative_mode() {
+  case "${THERMAL_OWNERSHIP:-}" in
+    aggressive|force) return 1 ;;
+    cooperative) return 0 ;;
+  esac
+  case "${FORCE_CPU_CAP:-}" in
+    1|true|on) return 1 ;;
+    0|false|off) return 0 ;;
+  esac
+  _acm_own="$(config_get THERMAL_OWNERSHIP 2>/dev/null)"
+  case "$_acm_own" in aggressive|force) return 1 ;; esac
+  _acm_force="$(config_get FORCE_CPU_CAP 2>/dev/null)"
+  case "$_acm_force" in 1|true|on) return 1 ;; esac
+  return 0
+}
+
+# vendor_thermal_active - 0 when a vendor thermal daemon is running
+vendor_thermal_active() {
+  case "${THERMALCORE_VENDOR_THERMAL:-}" in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  for _vta_p in mi_thermald thermald thermal-engine; do
+    pidof "$_vta_p" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+# applied_record KEY VALUE - remember the last cap written by ThermalCore
+applied_record() {
+  [ "${THERMALCORE_DRYRUN:-0}" = "1" ] && return 0
+  config_set "$1" "$2" "$THERMALCORE_APPLIED_STATE"
+}
+
+# ---------------------------------------------------------------------------
+# audio-safe mode: protect FastMixer from governor churn, abrupt jumps and
+# compaction boosts (enabled by PROTECT_AUDIO=1 in profile or env override)
+# ---------------------------------------------------------------------------
+audio_safe_active() {
+  [ "${THERMALCORE_PROTECT_AUDIO:-0}" = "1" ] && return 0
+  [ "${P_PROTECT_AUDIO:-0}" = "1" ] && return 0
+  return 1
+}
+
+# _write_cpu_max_safe PATH TARGET CUR_MAX HWMAX LABEL
+# Ramps scaling_max_freq in <=20% of hardware max steps during audio-safe mode.
+_write_cpu_max_safe() {
+  _wcms_path="$1"; _wcms_target="$2"; _wcms_cur="$3"; _wcms_hwmax="$4"; _wcms_label="$5"
+  if audio_safe_active && [ "${THERMALCORE_DRYRUN:-0}" != "1" ] \
+     && is_uint "$_wcms_cur" && is_uint "$_wcms_target" && [ "$_wcms_target" -gt "$_wcms_cur" ] \
+     && is_uint "$_wcms_hwmax" && [ "$_wcms_hwmax" -gt 0 ]; then
+    _wcms_step=$(( _wcms_hwmax / 5 ))
+    if [ "$_wcms_step" -gt 0 ] && [ $(( _wcms_target - _wcms_cur )) -gt "$_wcms_step" ]; then
+      _wcms_v="$_wcms_cur"
+      while [ $(( _wcms_target - _wcms_v )) -gt "$_wcms_step" ]; do
+        _wcms_v=$(( _wcms_v + _wcms_step ))
+        write_file "$_wcms_path" "$_wcms_v"
+        sleep 0.05
+      done
+      log "audio-safe: $_wcms_label max ramped $_wcms_cur -> $_wcms_target kHz"
+    fi
+  fi
+  write_file "$_wcms_path" "$_wcms_target"
 }
 
 # ---------------------------------------------------------------------------
@@ -205,6 +286,11 @@ apply_cpu() {
             _want_gov="schedutil" ;;
         esac
       fi
+      if [ "$_skip_gov" = "0" ] && audio_safe_active; then
+        _cur_gov="$(read_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_governor")"
+        _note "cpu[$_base]: governor kept at ${_cur_gov:-current} (audio-safe)"
+        _skip_gov=1
+      fi
       if [ "$_skip_gov" = "0" ]; then
         if _new_gov="$(_pick_gov "$_want_gov" "$_gov_avail")"; then
           if write_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_governor" "$_new_gov"; then
@@ -225,15 +311,28 @@ apply_cpu() {
       _snap="$(pick_freq "$_avail_file" "$_target")"
       is_uint "$_snap" || _snap="$_target"
       [ "$_snap" -lt "${_ci_min:-0}" ] && _snap="$_ci_min"
-      # never lower max below current min: drop min first
-      if is_uint "$_cur_min" && [ "$_snap" -lt "$_cur_min" ]; then
-        write_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_min_freq" "${_ci_min:-0}" \
-          && _note "cpu[$_base]: min lowered to ${_ci_min:-0} kHz (ordering)"
+      _vendor_limited=0
+      if apply_cooperative_mode && vendor_thermal_active \
+         && is_uint "$_cur_max" && [ "$_snap" -gt "$_cur_max" ]; then
+        _last_cap="$(config_get "cpu_${_base}_max" "$THERMALCORE_APPLIED_STATE" 2>/dev/null)"
+        if [ "$_cur_max" != "$_last_cap" ]; then
+          _note "cpu[$_base]: vendor cap active ($_cur_max kHz), target $_snap kHz kept (cooperative)"
+          _snap="$_cur_max"
+          _vendor_limited=1
+        fi
       fi
-      if write_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_max_freq" "$_snap"; then
-        _note "cpu[$_base]: max -> $_snap kHz (${_max_pct}%)"
-      else
-        APPLY_FAIL=$((APPLY_FAIL + 1)); _note "cpu[$_base]: FAIL max_freq write ($_snap)"
+      if [ "$_vendor_limited" = "0" ]; then
+        # never lower max below current min: drop min first
+        if is_uint "$_cur_min" && [ "$_snap" -lt "$_cur_min" ]; then
+          write_file "/sys/devices/system/cpu/cpufreq/$_base/scaling_min_freq" "${_ci_min:-0}" \
+            && _note "cpu[$_base]: min lowered to ${_ci_min:-0} kHz (ordering)"
+        fi
+        if _write_cpu_max_safe "/sys/devices/system/cpu/cpufreq/$_base/scaling_max_freq" "$_snap" "$_cur_max" "$_ci_max" "cpu[$_base]"; then
+          applied_record "cpu_${_base}_max" "$_snap"
+          _note "cpu[$_base]: max -> $_snap kHz (${_max_pct}%)"
+        else
+          APPLY_FAIL=$((APPLY_FAIL + 1)); _note "cpu[$_base]: FAIL max_freq write ($_snap)"
+        fi
       fi
     fi
 
@@ -339,14 +438,32 @@ apply_gpu() {
             _want_gov="simple_ondemand" ;;
         esac
       fi
-      if [ -n "$_want_gov" ] && _new_gov="$(_pick_gov "$_want_gov" "$_gov_avail")"; then
-        if write_file "${_dir}/governor" "$_new_gov"; then
-          _note "gpu: governor -> $_new_gov"
+      if [ -n "$_want_gov" ]; then
+        _new_gov="$(_pick_gov "$_want_gov" "$_gov_avail")"
+        _gov_ok=0
+        if [ -n "$_new_gov" ]; then
+          if write_file "${_dir}/governor" "$_new_gov"; then
+            _note "gpu: governor -> $_new_gov"
+            _gov_ok=1
+          else
+            _note "gpu: WARN governor write failed ($_new_gov), trying fallback"
+          fi
         else
-          APPLY_FAIL=$((APPLY_FAIL + 1)); _note "gpu: FAIL governor write ($_new_gov)"
+          APPLY_WARN=$((APPLY_WARN + 1))
+          _note "gpu: governor '$_want_gov' unavailable, trying fallback"
         fi
-      else
-        [ -n "$_want_gov" ] && { APPLY_WARN=$((APPLY_WARN + 1)); _note "gpu: governor '$_want_gov' unavailable, kept current"; }
+        if [ "$_gov_ok" = "0" ]; then
+          _fb_ok=0
+          for _fb in simple_ondemand msm-adreno-tz simple_msm_adreno_tz userspace; do
+            [ "$_fb" = "$_new_gov" ] && continue
+            case " $_gov_avail " in *" $_fb "*) ;; *) continue ;; esac
+            if write_file "${_dir}/governor" "$_fb"; then
+              _note "gpu: governor fallback -> $_fb"
+              _fb_ok=1; break
+            fi
+          done
+          [ "$_fb_ok" = "1" ] || _note "gpu: WARN no usable governor, kept current"
+        fi
       fi
     fi
 
@@ -407,6 +524,12 @@ apply_io() {
     _note "io: skipped (disabled)"
     return 0
   fi
+  conflict_domains
+  case " ${_CD:-} " in
+    *" io "*)
+      _note "io: skipped — shared with ${_CD_IDS:-other module} (set OVERRIDE_CONFLICTS=1 to force)"
+      return 0 ;;
+  esac
   for _s in $(storage_devs); do
     _q="/sys/block/$_s/queue"
     # scheduler
@@ -450,10 +573,23 @@ apply_vm() {
     _note "vm: skipped (disabled)"
     return 0
   fi
+  conflict_domains
+  case " ${_CD:-} " in
+    *" vm "*)
+      _note "vm: skipped — shared with ${_CD_IDS:-other module} (set OVERRIDE_CONFLICTS=1 to force)"
+      return 0 ;;
+  esac
   _vm_set() {
     _vm_key="$1"; _vm_raw="$2"; _vm_min="$3"; _vm_max="$4"
     is_keep "$_vm_raw" && return 0
     _vm_val="$(clamp_int "$_vm_raw" "$_vm_min" "$_vm_max")"
+    if audio_safe_active && [ "$_vm_key" = "compaction_proactiveness" ]; then
+      read_val "/proc/sys/vm/$_vm_key"; _vm_cur="$_RV"
+      if is_uint "$_vm_cur" && [ "$_vm_val" -gt "$_vm_cur" ]; then
+        _note "vm: compaction_proactiveness kept at $_vm_cur (audio-safe, no boost)"
+        return 0
+      fi
+    fi
     if write_file "/proc/sys/vm/$_vm_key" "$_vm_val"; then
       _note "vm: $_vm_key -> $_vm_val"
     else
@@ -493,9 +629,13 @@ apply_profile() {
   init_default_config
   APPLY_FAIL=0; APPLY_WARN=0; APPLY_NOTE=""
 
+  _dry=0
+  [ "${THERMALCORE_DRYRUN:-0}" = "1" ] && _dry=1
+
   _backup=1
   [ "$(config_get BACKUP_ON_APPLY)" = "0" ] && _backup=0
   [ "$_ap_nobackup" = "--no-backup" ] && _backup=0
+  [ "$_dry" = "1" ] && _backup=0
 
   _auto_name="auto-$(date +%s)-$$"
   if [ "$_backup" = "1" ]; then
@@ -503,10 +643,21 @@ apply_profile() {
   fi
 
   load_profile "$_ap_conf"
+  if audio_safe_active; then
+    _note "audio: protected mode active (vendor CPU governor kept, max_freq ramped, compaction boost avoided)"
+  fi
   apply_cpu
   apply_gpu
   apply_io
   apply_vm
+  if audio_safe_active && [ "$_dry" = "0" ] && command -v audio_snapshot_once >/dev/null 2>&1; then
+    audio_snapshot_once
+    _au_u="$(config_get underruns "$THERMALCORE_DATA/audio.state" 2>/dev/null)"
+    _au_o="$(config_get overruns "$THERMALCORE_DATA/audio.state" 2>/dev/null)"
+    if is_uint "$_au_u" || is_uint "$_au_o"; then
+      _note "audio: snapshot underruns=${_au_u:-0} overruns=${_au_o:-0}"
+    fi
+  fi
 
   if [ "$APPLY_FAIL" -gt 0 ]; then
     log "apply_profile: $APPLY_FAIL critical failure(s) applying '$_ap_name' — rolling back"
@@ -517,6 +668,11 @@ apply_profile() {
       APPLY_NOTE="$APPLY_NOTE!! ${APPLY_FAIL} critical failure(s) (backup disabled)."
     fi
     return 1
+  fi
+
+  if [ "$_dry" = "1" ]; then
+    _note "dry-run: no changes applied"
+    return 0
   fi
 
   config_set CURRENT_PROFILE "$_ap_name"

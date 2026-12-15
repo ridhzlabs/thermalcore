@@ -66,16 +66,19 @@
     ['c_vm_compact', 'VM_COMPACTION_PROACTIVENESS', 'int'],
     ['c_vm_wboost', 'VM_WATERMARK_BOOST_FACTOR', 'int'],
     ['c_sugov_up', 'SUGOV_UP_RATE_LIMIT_US', 'int'],
-    ['c_sugov_down', 'SUGOV_DOWN_RATE_LIMIT_US', 'int']
+    ['c_sugov_down', 'SUGOV_DOWN_RATE_LIMIT_US', 'int'],
+    ['c_protect_audio', 'PROTECT_AUDIO', 'str']
   ];
 
   var DEMO_STATUS = {
     module: {
-      id: 'thermal-core', version: '2.7.0', profile: 'balanced', uptime_s: 90210,
+      id: 'thermal-core', version: '2.8.0', profile: 'balanced', uptime_s: 90210,
       daemon: { pid: 4094, alive: true, learning: 'true', debug: 'false' },
-      guard: { enabled: true, triggered: false, battery_max_c: 45, interval_s: 30, last_check: 0 },
+      guard: { enabled: true, triggered: false, battery_max_c: 45, skin_max_c: 43, skin_recover_c: 41, soc_max_c: 80, soc_recover_c: 75, skin_c: 42.4, soc_c: 56.9, rate_limit_s: 60, ownership: 'cooperative', reason: 'ok', interval_s: 30, last_check: 0 },
       toggles: { cpu: true, gpu: true, io: true, vm: true },
       relief: { enabled: true, night: true, mode: 'none', mem_avail_pct: 34 },
+      audio: { underruns: 41, overruns: 1596, jitter_max_ms: 30.2, ts: 0 },
+      override_conflicts: false,
       latest_backup: 'install-initial'
     },
     device: {
@@ -357,9 +360,9 @@
     var gpu = s.gpu || {};
     var cpu = s.cpu || {};
 
-    setText('versionChip', 'v' + (mod.version || '2.7.0'));
-    el('versionChip').textContent = 'v' + (mod.version || '2.7.0');
-    setText('aboutVersion', mod.version || '2.7.0');
+    setText('versionChip', 'v' + (mod.version || '2.8.0'));
+    el('versionChip').textContent = 'v' + (mod.version || '2.8.0');
+    setText('aboutVersion', mod.version || '2.8.0');
     setText('footerUpdate', state.demo ? 'preview' : ('updated ' + new Date().toLocaleTimeString()));
 
     var profile = mod.profile || 'balanced';
@@ -426,6 +429,31 @@
     gMeter.style.width = clamp(gpct, 1, 100) + '%';
     setText('gpuMeta', (gpu.name ? gpu.name + ' · ' : '') + 'max ' + fmtHz(gpu.max_hz));
 
+    /* guard sensors + audio snapshot */
+    var guardSkin = isNum(guard.skin_c) ? guard.skin_c : 0;
+    var guardSoc = isNum(guard.soc_c) ? guard.soc_c : 0;
+    setText('guardOwnership', (guard.ownership || 'cooperative') + (guard.triggered ? ' · triggered' : ''));
+    el('guardGrid').innerHTML = [
+      ['Skin', fmtTemp(guardSkin) + ' / ' + (isNum(guard.skin_max_c) ? guard.skin_max_c : 43) + ' °C'],
+      ['SoC', fmtTemp(guardSoc) + ' / ' + (isNum(guard.soc_max_c) ? guard.soc_max_c : 80) + ' °C'],
+      ['Battery', (guard.battery_max_c || 45) + ' °C'],
+      ['Rate limit', (guard.rate_limit_s || 60) + ' s'],
+      ['Last check', guard.last_check ? new Date(guard.last_check * 1000).toLocaleTimeString() : '—'],
+      ['Ownership', guard.ownership || 'cooperative']
+    ].map(function (row) {
+      return '<div><span>' + esc(row[0]) + '</span><b>' + esc(row[1]) + '</b></div>';
+    }).join('');
+    setText('guardReason', 'guard: ' + (guard.reason || (guard.triggered ? 'mitigating' : 'ok')));
+    var audio = mod.audio || {};
+    setText('audioState', audio.ts ? ('snapshot ' + new Date(audio.ts * 1000).toLocaleTimeString()) : 'no snapshot yet');
+    el('audioGrid').innerHTML = [
+      ['Underruns', audio.underruns || 0],
+      ['Overruns', audio.overruns || 0],
+      ['Jitter max', isNum(audio.jitter_max_ms) ? audio.jitter_max_ms.toFixed(1) + ' ms' : '0 ms']
+    ].map(function (row) {
+      return '<div><span>' + esc(row[0]) + '</span><b>' + esc(row[1]) + '</b></div>';
+    }).join('');
+
     /* zones */
     var zones = (s.thermals || []).slice().sort(function (a, b) { return (b.temp_c || 0) - (a.temp_c || 0); });
     if (zones.length) {
@@ -482,6 +510,31 @@
     if (gslider && document.activeElement !== gslider) gslider.value = gmax;
     setText('s_guard_max_val', gmax + '°C');
     paintRange(gslider);
+    var skmax = isNum(guard.skin_max_c) ? guard.skin_max_c : 43;
+    var skslider = el('s_guard_skin');
+    if (skslider && document.activeElement !== skslider) skslider.value = skmax;
+    setText('s_guard_skin_val', skmax + '°C');
+    paintRange(skslider);
+    var somax = isNum(guard.soc_max_c) ? guard.soc_max_c : 80;
+    var soslider = el('s_guard_soc');
+    if (soslider && document.activeElement !== soslider) soslider.value = somax;
+    setText('s_guard_soc_val', somax + '°C');
+    paintRange(soslider);
+    var grate = el('s_guard_rate');
+    if (grate && document.activeElement !== grate) {
+      var grv = String(guard.rate_limit_s || 60);
+      if (!grate.querySelector('option[value="' + grv + '"]')) {
+        var gro = document.createElement('option');
+        gro.value = grv; gro.textContent = grv + ' s';
+        grate.appendChild(gro);
+      }
+      grate.value = grv;
+    }
+    var gown = el('s_ownership');
+    if (gown && document.activeElement !== gown) {
+      var owv = guard.ownership === 'aggressive' ? 'aggressive' : 'cooperative';
+      gown.value = owv;
+    }
     var gint = el('s_guard_interval');
     if (gint && document.activeElement !== gint) {
       var iv = String(guard.interval_s || 30);
@@ -506,7 +559,9 @@
       var cs = Array.isArray(s.conflicts) ? s.conflicts : [];
       cb.classList.toggle('hidden', cs.length === 0);
       if (cs.length) setText('conflictList',
-        'Detected: ' + cs.join(', ') + '. ThermalCore stays passive and never writes to them — consider disabling them to avoid fights over the same kernel knobs.');
+        'Detected: ' + cs.join(', ') + '. ThermalCore stays passive and skips shared VM/IO knobs automatically' +
+        (mod.override_conflicts ? ' (override currently forced on).' : ' (unless OVERRIDE_CONFLICTS=1).') +
+        ' Consider disabling them to avoid fights over the same kernel knobs.');
     }
   }
 
@@ -590,6 +645,13 @@
       toast(opts.toast || (key + ' = ' + value), 'ok');
       if (opts.guard) {
         return runCli('guard ' + (value === '1' || value === 'true' ? 'start' : 'stop')).then(function () {
+          refresh(true);
+          return true;
+        });
+      }
+      if (opts.relief) {
+        var anyRelief = (el('s_relief') && el('s_relief').checked) || (el('s_night') && el('s_night').checked);
+        return runCli('relief ' + (anyRelief ? 'start' : 'stop')).then(function () {
           refresh(true);
           return true;
         });
@@ -790,6 +852,53 @@
     });
   }
 
+  function doDryRun(name, btn) {
+    if (state.demo) return toast('Preview mode — dry run unavailable.', 'warn');
+    busyBtn(btn, true);
+    runCli('apply ' + shq(name) + ' --dry-run', ACTION_TIMEOUT_MS).then(function (res) {
+      busyBtn(btn, false);
+      openModal({
+        title: 'Dry run: ' + profileLabel(name),
+        body: res.ok ? 'Planned writes only — nothing was changed.' : 'Dry run failed.',
+        pre: [res.out, res.err].filter(Boolean).join('\n') || 'no output',
+        okText: 'Close', hideCancel: true
+      });
+    });
+  }
+
+  function showDiag(text) {
+    var v = el('diagView');
+    if (!v) return;
+    v.textContent = text;
+    v.classList.remove('hidden');
+  }
+
+  function runModem(btn) {
+    if (state.demo) return toast('Preview mode — diagnostics unavailable.', 'warn');
+    busyBtn(btn, true);
+    runCli('modem').then(function (res) {
+      busyBtn(btn, false);
+      if (!res.ok) { showDiag(res.err || res.out || 'error'); return errorDialog('Radio diagnostics failed', res); }
+      showDiag(res.out || '(no output)');
+      toast('Radio diagnostics ready', 'ok');
+    });
+  }
+
+  function runTrace(btn) {
+    if (state.demo) return toast('Preview mode — tracing unavailable.', 'warn');
+    if (state.busy) return;
+    state.busy = true;
+    busyBtn(btn, true);
+    toast('Sampling for 1 minute…', 'warn');
+    runCli('trace --minutes 1', 90000).then(function (res) {
+      state.busy = false;
+      busyBtn(btn, false);
+      if (!res.ok) return errorDialog(res.timeout ? 'Trace timed out' : 'Trace failed', res);
+      showDiag('trace saved: ' + res.out);
+      openModal({ title: 'Trace complete', body: 'Lightweight CSV saved on device (with one-shot audio snapshot footer).', pre: res.out, okText: 'Close', hideCancel: true });
+    });
+  }
+
   function doSetProp(key, value, label) {
     if (state.demo) return toast('Preview mode — no changes written.', 'warn');
     return bridgeExec('setprop ' + shq(key) + ' ' + shq(value)).then(function (r) {
@@ -816,6 +925,7 @@
         '<div class="pc-meta">' + p.tags.map(function (t) { return '<span>' + esc(t) + '</span>'; }).join('') + '</div>' +
         '<div class="pc-actions">' +
         '<button class="btn btn-primary btn-sm" type="button" data-apply="' + name + '">Apply</button>' +
+        '<button class="btn btn-ghost btn-sm" type="button" data-dryrun="' + name + '">Dry run</button>' +
         (name === 'custom'
           ? '<button class="btn btn-ghost btn-sm" type="button" data-edit="custom">Edit values</button>'
           : '') +
@@ -824,6 +934,9 @@
 
     $$('[data-apply]', el('profileGrid')).forEach(function (btn) {
       btn.addEventListener('click', function () { doApply(btn.getAttribute('data-apply'), btn); });
+    });
+    $$('[data-dryrun]', el('profileGrid')).forEach(function (btn) {
+      btn.addEventListener('click', function () { doDryRun(btn.getAttribute('data-dryrun'), btn); });
     });
     $$('[data-edit]', el('profileGrid')).forEach(function (btn) {
       btn.addEventListener('click', function () { switchTab('custom'); });
@@ -845,8 +958,8 @@
     bindToggle('s_gpu', 'ENABLE_GPU_TWEAKS');
     bindToggle('s_io', 'ENABLE_IO_TWEAKS');
     bindToggle('s_vm', 'ENABLE_VM_TWEAKS');
-    bindToggle('s_relief', 'ENABLE_RAM_RELIEF', { toast: 'RAM relief updated' });
-    bindToggle('s_night', 'NIGHT_LEAN', { toast: 'Night lean updated' });
+    bindToggle('s_relief', 'ENABLE_RAM_RELIEF', { relief: true, toast: 'RAM relief updated' });
+    bindToggle('s_night', 'NIGHT_LEAN', { relief: true, toast: 'Night lean updated' });
     bindToggle('s_guard', 'ENABLE_THERMAL_GUARD', { guard: true, toast: 'Thermal guard updated' });
     bindToggle('quickGuard', 'ENABLE_THERMAL_GUARD', { guard: true, toast: 'Thermal guard updated' });
 
@@ -864,6 +977,28 @@
 
     el('s_guard_interval').addEventListener('change', function () {
       setConfig('THERMAL_GUARD_INTERVAL', el('s_guard_interval').value, { toast: 'Guard interval updated' });
+    });
+    var gsk = el('s_guard_skin');
+    gsk.addEventListener('input', function () { setText('s_guard_skin_val', gsk.value + '°C'); paintRange(gsk); });
+    gsk.addEventListener('change', function () {
+      var v = parseInt(gsk.value, 10) || 43;
+      var rec = clamp(v - 2, 30, 55);
+      setConfig('THERMAL_GUARD_SKIN_MAX_C', v, { toast: 'Skin threshold: ' + v + '°C (recover at ' + rec + '°C)' })
+        .then(function (ok) { if (ok) runCli('config set THERMAL_GUARD_SKIN_RECOVER_C ' + shq(rec)); });
+    });
+    var gso = el('s_guard_soc');
+    gso.addEventListener('input', function () { setText('s_guard_soc_val', gso.value + '°C'); paintRange(gso); });
+    gso.addEventListener('change', function () {
+      var v = parseInt(gso.value, 10) || 80;
+      var rec = clamp(v - 5, 55, 105);
+      setConfig('THERMAL_GUARD_SOC_MAX_C', v, { toast: 'SoC threshold: ' + v + '°C (recover at ' + rec + '°C)' })
+        .then(function (ok) { if (ok) runCli('config set THERMAL_GUARD_SOC_RECOVER_C ' + shq(rec)); });
+    });
+    el('s_guard_rate').addEventListener('change', function () {
+      setConfig('THERMAL_GUARD_RATE_LIMIT_S', el('s_guard_rate').value, { toast: 'Guard rate limit updated' });
+    });
+    el('s_ownership').addEventListener('change', function () {
+      setConfig('THERMAL_OWNERSHIP', el('s_ownership').value, { toast: 'Ownership: ' + el('s_ownership').value });
     });
 
     el('s_learning').addEventListener('change', function () {
@@ -907,6 +1042,8 @@
     el('backupNow').addEventListener('click', function () { doBackup(el('backupNow')); });
     el('restoreLatest').addEventListener('click', function () { doRestore('latest', el('restoreLatest')); });
     el('restoreFactory').addEventListener('click', function () { doRestore('factory', el('restoreFactory')); });
+    el('modemRun').addEventListener('click', function () { runModem(el('modemRun')); });
+    el('traceRun').addEventListener('click', function () { runTrace(el('traceRun')); });
     el('logRefresh').addEventListener('click', refreshLog);
     el('logExport').addEventListener('click', function () {
       if (state.demo) return toast('Preview mode — no changes written.', 'warn');
